@@ -23,7 +23,7 @@ final class Compositor {
 
     /// With no `screen` yet the pass just clears to transparent, so the real desktop shows through.
     func encode(_ cmd: MTLCommandBuffer, _ rpd: MTLRenderPassDescriptor, screen: MTLTexture?, field: MTLTexture,
-                fresh: MTLTexture, cursor: MTLTexture?, params: CompositeParams) {
+                cursor: MTLTexture?, params: CompositeParams) {
         rpd.colorAttachments[0].loadAction = .clear
         rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         guard let re = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return }
@@ -33,7 +33,6 @@ final class Compositor {
             re.setFragmentTexture(screen, index: 0)
             re.setFragmentTexture(field, index: 1)
             re.setFragmentTexture(cursor ?? blankCursor, index: 2)
-            re.setFragmentTexture(fresh, index: 3)
             re.setFragmentBytes(&cp, length: MemoryLayout<CompositeParams>.stride, index: 0)
             re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         }

@@ -40,8 +40,7 @@ enum Tuning {
     // MARK: Screen motion
     static let motionCarry: Float = 9.0        // velocity → moving things drag the jelly along
     static let motionInertia: Float = 1.1      // acceleration → lurch on start, fling on stop
-    static let motionFresh: Float = 0.8        // new content (a typed letter) swells in
-    static let freshFuzz: Float = 1.0          // and fizzes briefly where it appeared
+    static let motionPop: Float = 18           // new small content (a typed letter) pops the jelly
     static let habituationRate: Float = 1.0    // 1/s
     static let settleAfterFrames = 3           // no new frame for this many display frames → "held still"
     static let settleForFrames = 60            // keep settling the motion state this long

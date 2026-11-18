@@ -29,7 +29,7 @@ struct SimParams {
     float  swirl;          // gyro yaw rate
     float  inertGain;      // screen motion: acceleration → inertia (lurch on start, fling on stop)
     float  carryGain;      // screen motion: moving things drag the jelly with them
-    float  freshGain;      // newly appeared content (a typed letter) pops in
+    float  popGain;        // newly appeared small content (a typed letter) pops in
     float  dt;             // physics substep (s)
     int    impulseCount;
 };
@@ -60,16 +60,8 @@ struct CompositeParams {
     float  lensRadius;     // the soft lens that always sits under the cursor (height units)
     float2 mouse;          // uv
     float  lensStrength;   // 0 = off
-    float  fuzz;           // shimmer where new content just appeared (0 = off)
-    float  time;           // seconds, for the shimmer's noise
     float  pad;
 };
-
-static float hash12(float2 p) {
-    float3 p3 = fract(float3(p.xyx) * 0.1031);
-    p3 += dot(p3, p3.yzx + 33.33);
-    return fract((p3.x + p3.y) * p3.z);
-}
 
 constant float GRID_K       = 5000.0;   // neighbour coupling (wave speed). Stable below ~6000 at 120 Hz.
 constant float VISCOSITY    = 4.0;      // internal friction: neighbours move together, like one body.
@@ -183,6 +175,24 @@ kernel void mergeK(texture2d<float, access::read>  fine   [[texture(0)]],
     out.write(float4(mix(f1.xy, c, wc), 0, max(f1.w, f2.w)), gid);
 }
 
+// Fine-scale novelty at the jelly grid's own resolution (~9 px cells), so a single typed letter
+// fills a cell. Change a cell isn't used to is "novel"; constantly changing cells (video, spinners)
+// raise their baseline and stop registering. out: z = novelty (smoothed), w = baseline.
+kernel void novK(texture2d<float, access::read>  cur  [[texture(0)]],
+                 texture2d<float, access::read>  prev [[texture(1)]],
+                 texture2d<float, access::read>  oldN [[texture(2)]],
+                 texture2d<float, access::write> newN [[texture(3)]],
+                 uint2 gid [[thread_position_in_grid]]) {
+    int w = int(cur.get_width()), h = int(cur.get_height());
+    if (int(gid.x) >= w || int(gid.y) >= h) return;
+    if (gid.x < 2 || gid.y < 2 || int(gid.x) > w - 3 || int(gid.y) > h - 3) { newN.write(float4(0), gid); return; }
+    float change = fabs(cur.read(gid).x - prev.read(gid).x);
+    float4 o = oldN.read(gid);
+    float novel = max(0.0, change - o.w * 1.5 - 0.01);
+    float base = o.w + (change - o.w) * 0.04;
+    newN.write(float4(0, 0, mix(o.z, novel, 0.6), base), gid);
+}
+
 // Per-cell motion state. state: xy = velocity (uv/s), zw = acceleration (uv/s²).
 // habit: x = fresh-content level (held, decaying), y = change baseline, z = long-term busyness.
 kernel void motionK(texture2d<float, access::read>  flow     [[texture(0)]],
@@ -254,6 +264,7 @@ kernel void stepK(texture2d<float, access::read>  src    [[texture(0)]],
                   texture2d<float, access::write> dst    [[texture(1)]],
                   texture2d<float, access::read>  forces [[texture(2)]],
                   texture2d<float, access::read>  fresh  [[texture(3)]],
+                  texture2d<float, access::read>  novel  [[texture(4)]],
                   constant SimParams& p [[buffer(0)]],
                   constant Impulse* imps [[buffer(1)]],
                   uint2 gid [[thread_position_in_grid]]) {
@@ -301,14 +312,15 @@ kernel void stepK(texture2d<float, access::read>  src    [[texture(0)]],
     float4 m = bilerp(forces, uv);
     force += m.zw * p.carryGain - m.xy * p.inertGain;
 
-    // fresh content phases in: where something new appears (a typed letter, a notification), the
-    // jelly briefly swells outward from it. Small, local, and saturating so a big change doesn't slam.
-    float2 cf = 1.0 / float2(fresh.get_width(), fresh.get_height());
-    float fx = bilerp(fresh, uv + float2(cf.x, 0)).x - bilerp(fresh, uv - float2(cf.x, 0)).x;
-    float fy = bilerp(fresh, uv + float2(0, cf.y)).x - bilerp(fresh, uv - float2(0, cf.y)).x;
-    float2 fg = float2(fx, fy);
-    float fl = length(fg);
-    force += -fg / (fl + 1e-5) * tanh(fl * 12.0) * p.freshGain;
+    // new small content pops in: the jelly ripples outward from a freshly typed letter (the fine
+    // novelty gradient), scaled down where the coarse grid sees a large changed area — so letters,
+    // icons and cursors-in-text pop, while big changes (a window opening) don't jiggle
+    float nx = novel.read(gid + uint2(1, 0)).z - novel.read(gid - uint2(1, 0)).z;
+    float ny = novel.read(gid + uint2(0, 1)).z - novel.read(gid - uint2(0, 1)).z;
+    float area = bilerp(fresh, uv).x;
+    float smallness = 1.0 / (1.0 + area * 60.0);
+    float moving = 1.0 / (1.0 + 3.0 * length(m.zw) * 10.0);     // moving things don't also pop
+    force += -float2(nx, ny) * p.popGain * smallness * moving;
 
     v += force * p.dt;
     d += v * p.dt;
@@ -354,7 +366,6 @@ fragment float4 fs(VOut in [[stage_in]],
                    texture2d<float, access::sample> scr    [[texture(0)]],
                    texture2d<float, access::read>   fld    [[texture(1)]],
                    texture2d<float, access::sample> cursor [[texture(2)]],
-                   texture2d<float, access::read>   fresh  [[texture(3)]],
                    constant CompositeParams& cp [[buffer(0)]]) {
     constexpr sampler ss(filter::linear, address::clamp_to_edge);
     float2 uv = in.uv;
@@ -375,20 +386,6 @@ fragment float4 fs(VOut in [[stage_in]],
     float2 dxp = bilerp(fld, uv + float2(px.x, 0)).xy, dxm = bilerp(fld, uv - float2(px.x, 0)).xy;
     float2 dyp = bilerp(fld, uv + float2(0, px.y)).xy, dym = bilerp(fld, uv - float2(0, px.y)).xy;
     float div = (dxp.x - dxm.x) + (dyp.y - dym.y);     // > 0 stretched (thin), < 0 squashed (thick)
-
-    // new content phases in: where something just appeared (a typed letter, a popup), the image
-    // fizzes for a moment — a fine, fast, per-pixel-block jitter with a colour split that fades out
-    // as the content settles. Driven by the habituated "fresh" map, so video and spinners don't fizz.
-    if (cp.fuzz > 0.0) {
-        float f = saturate(bilerp(fresh, uv).x * 30.0) * cp.fuzz;
-        if (f > 0.01) {
-            float2 cell = floor(uv * float2(scr.get_width(), scr.get_height()) / 3.0);
-            float t = floor(cp.time * 40.0);
-            float2 jitter = float2(hash12(cell + t), hash12(cell + t + 17.0)) - 0.5;
-            d += jitter * f * 6.0 / float2(scr.get_width(), scr.get_height()) * 2.0;
-            d += (hash12(cell * 1.7 + t) - 0.5) * f * 0.0015;
-        }
-    }
 
     // refraction through the jelly, with dispersion that grows with the offset
     float ca = cp.fringe;

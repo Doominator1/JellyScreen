@@ -172,8 +172,8 @@ final class JellyEngine: NSObject, MTKViewDelegate {
         let motionGain = settings.strength(Prefs.motionOn, Prefs.motion) * gain
         params.inertGain = Tuning.motionInertia * motionGain
         params.carryGain = Tuning.motionCarry * motionGain
-        params.freshGain = Tuning.motionFresh * motionGain
-        if isWindingDown { params.inertGain = 0; params.carryGain = 0; params.freshGain = 0 }
+        params.popGain = Tuning.motionPop * motionGain
+        if isWindingDown { params.inertGain = 0; params.carryGain = 0; params.popGain = 0 }
 
         // haptics (from last frame's GPU stats)
         let (speed, accel) = stats.read()
@@ -260,9 +260,7 @@ final class JellyEngine: NSObject, MTKViewDelegate {
             look.cursorPos = pointer.position - SIMD2(Float(c.hotSpot.x), Float(c.hotSpot.y)) / size
             look.cursorSize = SIMD2(Float(c.size.width), Float(c.size.height)) / size
         }
-        look.fuzz = Tuning.freshFuzz * min(settings.strength(Prefs.motionOn, Prefs.motion), 1.5)
-        look.time = Float(now.truncatingRemainder(dividingBy: 1000))
-        compositor.encode(cmd, rpd, screen: frame?.texture, field: sim.field, fresh: motion.fresh,
+        compositor.encode(cmd, rpd, screen: frame?.texture, field: sim.field,
                           cursor: cursorImage?.texture, params: look)
         cmd.present(drawable)
         if frame != nil && !drewFirstFrame {
