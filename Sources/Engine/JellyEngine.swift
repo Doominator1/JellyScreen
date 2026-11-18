@@ -36,6 +36,8 @@ final class JellyEngine: NSObject, MTKViewDelegate {
     private var lastAnalyzed = 0.0
     private var framesSinceNew = 0
     private var wobblePending = false
+    /// Where the switch animations start (the menu-bar icon), in uv.
+    var animationOrigin = SIMD2<Float>(0.9, 0.0)
     /// True while the switch-off animation plays (the engine keeps drawing although "enabled" is off).
     private(set) var isWindingDown = false
 
@@ -68,9 +70,10 @@ final class JellyEngine: NSObject, MTKViewDelegate {
         guard frames.latest != nil else { completion(); return }
         isWindingDown = true
         wobblePending = false
-        SwitchOffWobble.schedule(into: impulses, now: CACurrentMediaTime(),
-                                 gain: Tuning.forceGain(Float(settings[Prefs.jellyness])))
-        DispatchQueue.main.asyncAfter(deadline: .now() + SwitchOffWobble.duration) { [weak self] in
+        SwitchAnimation.off(into: impulses, now: CACurrentMediaTime(),
+                            gain: Tuning.forceGain(Float(settings[Prefs.jellyness])),
+                            origin: animationOrigin, aspect: display.aspect)
+        DispatchQueue.main.asyncAfter(deadline: .now() + SwitchAnimation.offDuration) { [weak self] in
             self?.isWindingDown = false
             completion()
         }
@@ -93,7 +96,7 @@ final class JellyEngine: NSObject, MTKViewDelegate {
 
         if wobblePending, frame != nil {
             wobblePending = false
-            SwitchOnWobble.schedule(into: impulses, now: now, gain: gain)
+            SwitchAnimation.on(into: impulses, now: now, gain: gain, origin: animationOrigin, aspect: display.aspect)
         }
 
         var params = SimParams()

@@ -42,45 +42,49 @@ final class ImpulseQueue {
     }
 }
 
-/// The switch-off "implosion": everything collapses inward toward the centre, with a few pulls
-/// scattered across the screen, while the overlay fades out.
-enum SwitchOffWobble {
-    static let duration = 0.65
+/// Switch-on / switch-off animations, both anchored at the menu-bar icon.
+/// On: a burst at the icon, then rings of pushes sweeping outward across the whole screen.
+/// Off: the reverse, rings sweeping inward from the far corners, ending in a gulp at the icon.
+enum SwitchAnimation {
+    static let offDuration = 0.75
 
-    static func schedule(into q: ImpulseQueue, now: Double, gain: Float) {
+    static func on(into q: ImpulseQueue, now: Double, gain: Float, origin: SIMD2<Float>, aspect: Float) {
         let g = max(gain, 0.5)
-        q.add(ImpulseSpec(pos: [0.5, 0.5], radius: 0.45, dv: 1.0 * g, radial: -1, duration: 0.12), now: now)
-        for i in 0..<12 {
-            let a = Float(i) / 12 * 2 * .pi
-            let pos = SIMD2<Float>(0.5 + 0.38 * cos(a), 0.5 + 0.38 * sin(a))
-            q.add(ImpulseSpec(pos: pos, radius: 0.12, dv: 0.5 * g, dir: (SIMD2<Float>(0.5, 0.5) - pos) * 2, radial: 0,
-                              duration: 0.08), now: now, delay: 0.04)
-        }
-    }
-}
-
-/// The switch-on "big bang": the whole screen erupts at once, a field of bursts everywhere with
-/// random sizes and directions, then a second, softer aftershock, so it settles everywhere at once
-/// rather than spreading out from one point.
-enum SwitchOnWobble {
-    static func schedule(into q: ImpulseQueue, now: Double, gain: Float) {
-        let g = max(gain, 0.5)
-        var rng = SystemRandomNumberGenerator()
-        func r(_ a: Float, _ b: Float) -> Float { Float.random(in: a...b, using: &rng) }
-        let cols = 6, rows = 4
-        for i in 0..<cols {
-            for j in 0..<rows {
-                let pos = SIMD2<Float>((Float(i) + r(0.15, 0.85)) / Float(cols), (Float(j) + r(0.15, 0.85)) / Float(rows))
-                let angle = r(0, 2 * .pi)
-                q.add(ImpulseSpec(pos: pos, radius: r(0.07, 0.14), dv: r(0.45, 0.85) * g,
-                                  dir: SIMD2(cos(angle), sin(angle)) * r(0, 0.6), radial: r(-0.4, 1),
-                                  duration: Double(r(0.05, 0.09))),
-                      now: now, delay: Double(r(0, 0.03)))
+        q.add(ImpulseSpec(pos: origin, radius: 0.18, dv: 1.3 * g, duration: 0.07), now: now)
+        for (ring, dist) in ringDistances.enumerated() {
+            for p in ringPoints(origin: origin, distance: dist, aspect: aspect) {
+                let away = simd_normalize((p - origin) * SIMD2(aspect, 1) + 1e-5)
+                q.add(ImpulseSpec(pos: p, radius: 0.13, dv: 0.75 * g * (1 - 0.12 * Float(ring)), dir: away, radial: 0.3,
+                                  duration: 0.07), now: now, delay: 0.05 + 0.075 * Double(ring))
             }
         }
-        for _ in 0..<8 {
-            q.add(ImpulseSpec(pos: [r(0.05, 0.95), r(0.05, 0.95)], radius: r(0.12, 0.22), dv: r(0.25, 0.4) * g,
-                              radial: r(-1, 1), duration: 0.08), now: now, delay: Double(r(0.14, 0.22)))
+    }
+
+    static func off(into q: ImpulseQueue, now: Double, gain: Float, origin: SIMD2<Float>, aspect: Float) {
+        let g = max(gain, 0.5)
+        for (i, dist) in ringDistances.reversed().enumerated() {
+            for p in ringPoints(origin: origin, distance: dist, aspect: aspect) {
+                let toward = simd_normalize((origin - p) * SIMD2(aspect, 1) + 1e-5)
+                q.add(ImpulseSpec(pos: p, radius: 0.13, dv: 0.7 * g, dir: toward, radial: 0, duration: 0.07),
+                      now: now, delay: 0.07 * Double(i))
+            }
         }
+        q.add(ImpulseSpec(pos: origin, radius: 0.22, dv: 1.2 * g, radial: -1, duration: 0.1),
+              now: now, delay: 0.07 * Double(ringDistances.count))
+    }
+
+    /// Ring radii (in height units) that together cover the whole screen from any origin.
+    private static let ringDistances: [Float] = [0.22, 0.45, 0.7, 0.95, 1.25, 1.6]
+
+    /// Points on a ring around `origin` that land on screen (at most ~7 per ring, GPU budget 32/frame).
+    private static func ringPoints(origin: SIMD2<Float>, distance: Float, aspect: Float) -> [SIMD2<Float>] {
+        let n = 14
+        var pts: [SIMD2<Float>] = []
+        for i in 0..<n {
+            let a = Float(i) / Float(n) * 2 * .pi + distance * 1.7
+            let p = origin + SIMD2(cos(a) / aspect, sin(a)) * distance
+            if p.x > -0.05 && p.x < 1.05 && p.y > -0.05 && p.y < 1.05 { pts.append(p) }
+        }
+        return pts.count > 7 ? stride(from: 0, to: pts.count, by: 2).map { pts[$0] } : pts
     }
 }

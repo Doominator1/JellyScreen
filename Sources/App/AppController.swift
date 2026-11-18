@@ -56,11 +56,12 @@ final class AppController: NSObject, NSApplicationDelegate {
     /// Implode, fading the overlay out over the second half, then call `done`.
     private func windDown(_ engine: JellyEngine, _ overlay: OverlayWindow, done: @escaping () -> Void) {
         cursor.setHidden(false)
+        engine.animationOrigin = iconOrigin(engine)
         engine.windDown(completion: done)
-        DispatchQueue.main.asyncAfter(deadline: .now() + SwitchOffWobble.duration * 0.4) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + SwitchAnimation.offDuration * 0.4) {
             guard engine.isWindingDown else { return }     // switched back on mid-animation
             NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = SwitchOffWobble.duration * 0.6
+                ctx.duration = SwitchAnimation.offDuration * 0.6
                 overlay.animator().alphaValue = 0
             }
         }
@@ -124,6 +125,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         if run {
             let switchedOn = !wasEnabled
             engine.reset(wobble: switchedOn)
+            engine.animationOrigin = iconOrigin(engine)
             overlay.alphaValue = 1
             overlay.orderFrontRegardless()            // transparent until the first frame
             overlay.metalView.isPaused = false
@@ -148,6 +150,12 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
         icon.setOn(on, animated: on && !wasEnabled)
         wasEnabled = on
+    }
+
+    /// The menu-bar icon's centre in uv (top-right corner if it's hidden).
+    private func iconOrigin(_ engine: JellyEngine) -> SIMD2<Float> {
+        guard let f = icon?.buttonFrame else { return SIMD2(0.92, 0.01) }
+        return engine.display.uv(NSPoint(x: f.midX, y: f.midY))
     }
 
     /// Windows hidden from the capture: only the overlay itself. Everything else — the menu bar,
