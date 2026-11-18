@@ -54,6 +54,19 @@ final class JellyEngine: NSObject, MTKViewDelegate {
     private var lastDrawTime = 0.0
     private var lastDrawnMouse = SIMD2<Float>(-1, -1)
     private var lastInputs = SIMD4<Float>(0, 0, 0, 0)
+    private var lastSeenMouse = SIMD2<Float>(-1, -1)
+    private var heldUniform = SIMD2<Float>(0, 0)
+    private var heldSwirl: Float = 0
+
+    // Passthrough (see DESIGN.md › Performance)
+    private var passthrough = false
+    private var restFrames = 0
+    /// The small window that carries the cursor lens during passthrough.
+    var lensView: MTKView?
+    /// Called (main queue) once the change is on screen: (jelly overlay shown, lens window in use).
+    var onPresentation: ((Bool, Bool) -> Void)?
+    /// Called just before passthrough starts: move the lens window to this frame.
+    var onPositionLens: ((NSRect) -> Void)?
     private var lastCursorVersion = -1
 
     init?(gpu: GPUContext, display: DisplayInfo, inputs: EngineInputs) {
@@ -78,6 +91,8 @@ final class JellyEngine: NSObject, MTKViewDelegate {
         stats.reset()
         wobblePending = wobble
         drewFirstFrame = false
+        passthrough = false
+        restFrames = 0
         invalidate()
         inputs.cursor.setHidden(false)
     }
@@ -92,6 +107,7 @@ final class JellyEngine: NSObject, MTKViewDelegate {
     func windDown(completion: @escaping () -> Void) {
         guard frames.latest != nil else { completion(); return }
         isWindingDown = true
+        restFrames = 0
         windDownStart = CACurrentMediaTime()
         wobblePending = false
         SwitchAnimation.off(into: impulses, now: CACurrentMediaTime(),
@@ -160,6 +176,7 @@ final class JellyEngine: NSObject, MTKViewDelegate {
         // motion sensor
         var shake: Float = 0
         let sensor = settings.strength(Prefs.sensorOn, Prefs.sensor) * gain
+        if sensor <= 0 { heldUniform = .zero; heldSwirl = 0 }
         if sensor > 0, let s = inputs.sensor.snapshot() {
             var u = SIMD2<Float>(s.tilt.x, -s.tilt.y) * Tuning.tilt              // slides downhill
             u += SIMD2<Float>(-s.linear.x, s.linear.y) * Tuning.shake          // lags behind a shake
@@ -167,8 +184,13 @@ final class JellyEngine: NSObject, MTKViewDelegate {
             u *= sensor
             let m = simd_length(u)
             if m > Tuning.uniformForceClamp { u *= Tuning.uniformForceClamp / m }
-            params.uniformForce = u
-            params.swirl = s.gyro.z * Tuning.gyroSwirl * sensor
+            // sensor noise below the deadband can't move anything visibly: hold the last force, so
+            // it doesn't keep the jelly (and the GPU) busy forever
+            if simd_length(u - heldUniform) > Tuning.forceDeadband { heldUniform = u }
+            let swirl = s.gyro.z * Tuning.gyroSwirl * sensor
+            if abs(swirl - heldSwirl) > Tuning.forceDeadband { heldSwirl = swirl }
+            params.uniformForce = heldUniform
+            params.swirl = heldSwirl
             shake = simd_length(s.linear)
         }
 
@@ -190,7 +212,7 @@ final class JellyEngine: NSObject, MTKViewDelegate {
         if isWindingDown { params.inertGain = 0; params.carryGain = 0 }
 
         // haptics (from last frame's GPU stats)
-        let (speed, accel, maxVelocity, motionActivity) = stats.read()
+        let (speed, accel, maxVelocity, motionActivity, maxDisplacement) = stats.read()
         inputs.haptics.update(HapticDirector.Frame(now: now, jellySpeed: speed, motionAccel: accel,
                                                    clicks: mouse > 0 ? pointerEvents : [], shake: shake),
                               sensitivity: settings.strength(Prefs.hapticsOn, Prefs.haptics) * 0.6)
@@ -237,29 +259,43 @@ final class JellyEngine: NSObject, MTKViewDelegate {
         let cursorImage = inputs.cursor.isHidden && !inputs.cursor.isRealCursorVisible
             ? inputs.cursor.currentImage(device: gpu.device, now: now) : nil
 
-        // ---- idle? ----
+        // ---- what to show ----
         quietFrames = maxVelocity < Tuning.restVelocity ? quietFrames + 1 : 0
         let inputSignature = SIMD4<Float>(params.press, params.uniformForce.x, params.uniformForce.y, params.swirl)
         let inputsChanged = simd_length(inputSignature - lastInputs) > 1e-4
         let cursorChanged = cursorImage != nil && inputs.cursor.imageVersion != lastCursorVersion
+        let pointerMoved = pointer.position != lastSeenMouse
+        lastSeenMouse = pointer.position
+        let noInput = active.isEmpty && impulses.isEmpty && pointerEvents.isEmpty && keys.isEmpty
+            && !pointerMoved && pointer.velocity == .zero && !inputsChanged
+
+        // Passthrough: a flat, still jelly shows exactly the real screen, so hide the overlay and let
+        // WindowServer draw the screen as if JellyScreen weren't there (the cursor lens moves to a
+        // tiny window). The overlay returns the moment anything would visibly move.
+        let atRest = Tuning.passthrough && frame != nil && drewFirstFrame && !needsClear && !wobblePending
+            && !isWindingDown && !settings[Prefs.cursorInJelly] && noInput && !pointer.isDown
+            && maxDisplacement < Tuning.restDisplacement && maxVelocity < Tuning.restVelocity
+            && motionActivity < Tuning.settleActivity
+        restFrames = atRest ? restFrames + 1 : 0
+        let wantPassthrough = restFrames > Tuning.quietFramesBeforeIdle
+
         let idle = frame != nil && !needsRedraw && !needsClear && !wobblePending && !isWindingDown && !analyze
-            && active.isEmpty && impulses.isEmpty && pointerEvents.isEmpty && keys.isEmpty
-            && pointer.position == lastDrawnMouse && pointer.velocity == .zero && !inputsChanged
-            && quietFrames >= Tuning.quietFramesBeforeIdle && !cursorChanged
+            && noInput && pointer.position == lastDrawnMouse && quietFrames >= Tuning.quietFramesBeforeIdle
+            && !cursorChanged && wantPassthrough == passthrough
         if idle {
             physicsTime = 0                             // resume cleanly, no catch-up burst
             return
         }
         guard inflight.wait(timeout: .now()) == .success else { return }
-        guard let cmd = gpu.queue.makeCommandBuffer(), let rpd = view.currentRenderPassDescriptor,
-              let drawable = view.currentDrawable else { inflight.signal(); return }
+        guard let cmd = gpu.queue.makeCommandBuffer() else { inflight.signal(); return }
+        let redrawLens = needsRedraw
         needsRedraw = false
         lastDrawTime = now
         lastDrawnMouse = pointer.position
         lastInputs = inputSignature
         lastCursorVersion = inputs.cursor.imageVersion
 
-        // ---- GPU ----
+        // ---- GPU: simulation and analysis ----
         let statBuffer = stats.next(device: gpu.device)
         let cells = (sim: Float(sim.field.width * sim.field.height), motion: Float(motion.forces.width * motion.forces.height))
         let sema = inflight
@@ -286,11 +322,11 @@ final class JellyEngine: NSObject, MTKViewDelegate {
                 ce.setBytes(&s, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 1)
                 gpu.dispatch(ce, over: tex)
             }
-            // maxima: jelly velocity (idle detection) and leftover screen-motion / pop-in activity
-            // (stops settle passes as soon as there's nothing left to settle)
+            // maxima: jelly velocity and displacement (idle + passthrough), and leftover screen-motion /
+            // pop-in activity (ends settle passes as soon as there's nothing left to settle)
             ce.setComputePipelineState(maxPSO)
-            for (tex, sel) in [(sim.field, SIMD2<UInt32>(2, 1)), (motion.forces, SIMD2<UInt32>(3, 2)),
-                               (motion.popDisplacement, SIMD2<UInt32>(3, 0))] {
+            for (tex, sel) in [(sim.field, SIMD2<UInt32>(2, 1)), (sim.field, SIMD2<UInt32>(4, 0)),
+                               (motion.forces, SIMD2<UInt32>(3, 2)), (motion.popDisplacement, SIMD2<UInt32>(3, 0))] {
                 var s = sel
                 ce.setTexture(tex, index: 0)
                 ce.setBytes(&s, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 1)
@@ -299,6 +335,7 @@ final class JellyEngine: NSObject, MTKViewDelegate {
             ce.endEncoding()
         }
 
+        // ---- GPU: display ----
         var look = CompositeParams()
         look.shine = settings.strength(Prefs.shineOn, Prefs.shine) * Tuning.shine
         look.fringe = settings.strength(Prefs.fringeOn, Prefs.fringe) * Tuning.fringe
@@ -312,15 +349,54 @@ final class JellyEngine: NSObject, MTKViewDelegate {
             look.cursorPos = pointer.position - SIMD2(Float(c.hotSpot.x), Float(c.hotSpot.y)) / size
             look.cursorSize = SIMD2(Float(c.size.width), Float(c.size.height)) / size
         }
-        compositor.encode(cmd, rpd, screen: frame?.texture, renderField: sim.renderField,
-                          pop: motion.popDisplacement, cursor: cursorImage?.texture, params: look)
-        cmd.present(drawable)
-        if frame != nil && !drewFirstFrame {
-            drewFirstFrame = true
-            let reveal = onFirstDraw
-            cmd.addCompletedHandler { _ in DispatchQueue.main.async { reveal?() } }
+
+        let entering = wantPassthrough && !passthrough
+        let leaving = !wantPassthrough && passthrough
+        passthrough = wantPassthrough
+        let presentation = onPresentation
+
+        if !passthrough {
+            // full overlay
+            if let rpd = view.currentRenderPassDescriptor, let drawable = view.currentDrawable {
+                compositor.encode(cmd, rpd, screen: frame?.texture, renderField: sim.renderField,
+                                  pop: motion.popDisplacement, cursor: cursorImage?.texture, params: look)
+                // reveal the overlay only once this fresh frame is actually on screen
+                if leaving { drawable.addPresentedHandler { _ in DispatchQueue.main.async { presentation?(true, false) } } }
+                cmd.present(drawable)
+            }
+            if frame != nil && !drewFirstFrame {
+                drewFirstFrame = true
+                let reveal = onFirstDraw
+                cmd.addCompletedHandler { _ in DispatchQueue.main.async { reveal?() } }
+            }
+        } else if look.lensStrength > 0, let lens = lensView,
+                  entering || analyzeImage != nil || redrawLens {
+            // passthrough with the cursor lens: draw just the little square around the cursor
+            if entering { onPositionLens?(lensRect(around: pointer.position).frame) }
+            let r = lensRect(around: pointer.position)
+            look.uvOrigin = r.uvOrigin
+            look.uvScale = r.uvSize
+            if let rpd = lens.currentRenderPassDescriptor, let drawable = lens.currentDrawable {
+                compositor.encode(cmd, rpd, screen: frame?.texture, renderField: sim.renderField,
+                                  pop: motion.popDisplacement, cursor: nil, params: look)
+                if entering { drawable.addPresentedHandler { _ in DispatchQueue.main.async { presentation?(false, true) } } }
+                cmd.present(drawable)
+            }
+        } else if entering {
+            DispatchQueue.main.async { presentation?(false, false) }
         }
         cmd.commit()
+    }
+
+    /// The lens window's square around the cursor: its Cocoa frame (whole points) and its uv rect.
+    func lensRect(around mouse: SIMD2<Float>) -> (frame: NSRect, uvOrigin: SIMD2<Float>, uvSize: SIMD2<Float>) {
+        let f = display.frame
+        let side = CGFloat(Tuning.lensWindowScale * Tuning.cursorLensRadius) * f.height
+        let cx = f.minX + CGFloat(mouse.x) * f.width, cy = f.minY + CGFloat(1 - mouse.y) * f.height
+        let rect = NSRect(x: (cx - side / 2).rounded(), y: (cy - side / 2).rounded(), width: side.rounded(), height: side.rounded())
+        let origin = SIMD2<Float>(Float((rect.minX - f.minX) / f.width), Float(1 - (rect.maxY - f.minY) / f.height))
+        let size = SIMD2<Float>(Float(rect.width / f.width), Float(rect.height / f.height))
+        return (rect, origin, size)
     }
 }
 
@@ -334,24 +410,29 @@ final class GPUStats {
     private var accel: Float = 0
     private var maxVelocity: Float = .infinity       // unknown until the first readback: not at rest
     private var motionActivity: Float = .infinity
+    private var maxDisplacement: Float = .infinity
 
     func next(device: MTLDevice) -> MTLBuffer {
         if buffers.isEmpty {
-            for _ in 0..<4 { if let b = device.makeBuffer(length: 16, options: .storageModeShared) { buffers.append(b) } }
+            for _ in 0..<4 { if let b = device.makeBuffer(length: 32, options: .storageModeShared) { buffers.append(b) } }
         }
         let b = buffers[index % buffers.count]
         index += 1
-        memset(b.contents(), 0, 16)
+        memset(b.contents(), 0, 32)
         return b
     }
 
     func store(_ b: MTLBuffer, cells: (sim: Float, motion: Float)) {
-        let p = b.contents().bindMemory(to: UInt32.self, capacity: 4)
+        let p = b.contents().bindMemory(to: UInt32.self, capacity: 8)
         let s = Float(p[0]) / 1000 / cells.sim, a = Float(p[1]) / 1000 / cells.motion
-        let m = Float(p[2]) / 1e6, act = Float(p[3]) / 1e6
-        lock.withLock { speed = s; accel = a; maxVelocity = m; motionActivity = act }
+        let m = Float(p[2]) / 1e6, act = Float(p[3]) / 1e6, disp = Float(p[4]) / 1e6
+        lock.withLock { speed = s; accel = a; maxVelocity = m; motionActivity = act; maxDisplacement = disp }
     }
 
-    func read() -> (Float, Float, Float, Float) { lock.withLock { (speed, accel, maxVelocity, motionActivity) } }
-    func reset() { lock.withLock { speed = 0; accel = 0; maxVelocity = .infinity; motionActivity = .infinity } }
+    func read() -> (Float, Float, Float, Float, Float) {
+        lock.withLock { (speed, accel, maxVelocity, motionActivity, maxDisplacement) }
+    }
+    func reset() {
+        lock.withLock { speed = 0; accel = 0; maxVelocity = .infinity; motionActivity = .infinity; maxDisplacement = .infinity }
+    }
 }

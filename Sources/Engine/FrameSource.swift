@@ -181,6 +181,10 @@ final class FrameSource: NSObject, SCStreamOutput, SCStreamDelegate {
               let rawStatus = infos.first?[.status] as? Int,
               SCFrameStatus(rawValue: rawStatus) == .complete,
               let pb = CMSampleBufferGetImageBuffer(sb), let cache = textureCache else { return }
+        // A "complete" frame whose dirty-rect list is empty changed nothing (e.g. it was triggered by
+        // our own excluded overlay presenting). Treating it as new would wake the analysis and a
+        // redraw, which presents again — a self-sustaining 60 fps loop. Ignore it.
+        if let dirty = infos.first?[.dirtyRects] as? [Any], dirty.isEmpty { return }
         let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
         var cv: CVMetalTexture?
         guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, nil, .bgra8Unorm, w, h, 0, &cv) == kCVReturnSuccess,

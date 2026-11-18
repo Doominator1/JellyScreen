@@ -63,6 +63,8 @@ struct CompositeParams {
     float2 mouse;          // uv
     float  lensStrength;   // 0 = off
     float  popStrength;    // pop-in bulge around newly appeared content (0 = off)
+    float2 uvOrigin;       // the part of the display this drawable covers:
+    float2 uvScale;        //   the full overlay is (0,0)+(1,1); the lens window a small square
 };
 
 constant float GRID_K       = 5000.0;   // neighbour coupling (wave speed). Stable below ~6000 at 120 Hz.
@@ -454,7 +456,7 @@ fragment float4 fs(VOut in [[stage_in]],
                    texture2d<float, access::sample> pop    [[texture(3)]],   // popSpreadK: xy = displacement
                    constant CompositeParams& cp [[buffer(0)]]) {
     constexpr sampler ss(filter::linear, address::clamp_to_edge);
-    float2 uv = in.uv;
+    float2 uv = cp.uvOrigin + in.uv * cp.uvScale;
 
     // a soft lens always rides under the cursor: content gently magnifies toward its centre
     if (cp.lensStrength > 0.0) {

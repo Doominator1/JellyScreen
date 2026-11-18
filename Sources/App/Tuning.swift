@@ -32,8 +32,9 @@ enum Tuning {
     static let forceClickRadius: Float = 0.17
 
     // MARK: Typing
-    static let keyDV: Float = 0.9              // an ordinary key, nearest row
-    static let keyRowSpacing: Float = 0.045    // one keyboard row of distance below the screen, in uv
+    static let keyDV: Float = 1.7              // a key in the row nearest the screen
+    static let keyRowSpacing: Float = 0.022    // one keyboard row of distance below the screen, in uv
+    static let keyRadius: Float = 0.10         // size of a key's hit (nearest row; farther rows spread wider)
     static let keyDistanceFalloff: Float = 0.35  // strength = 1 / (1 + falloff · rows farther than the top row)
     static let keyboardWidth: Float = 0.9      // keyboard width as a fraction of the screen width
 
@@ -50,6 +51,13 @@ enum Tuning {
     static let restVelocity: Float = 2e-4      // uv/s: below this everywhere, the jelly counts as at rest
     static let quietFramesBeforeIdle = 4       // GPU stats lag a few frames; wait this many quiet ones
     static let settleActivity: Float = 0.003   // max leftover motion force / pop displacement that counts as settled
+
+    // MARK: Passthrough (the overlay steps aside while the jelly is flat and still)
+    static let passthrough = true
+    static let restDisplacement: Float = 0.00025   // uv (≈ 0.4 px): flatter than this counts as flat
+    static let forceDeadband: Float = 0.01     // sensor force changes smaller than this (< 0.2 px of
+                                               // displacement) are ignored, so sensor noise can't keep it busy
+    static let lensWindowScale: Float = 2.4    // lens window side = this × lens radius × screen height
 
     // MARK: Motion sensor
     static let tilt: Float = 10

@@ -10,6 +10,9 @@ final class AppController: NSObject, NSApplicationDelegate {
     private let cursor = CursorLayer()
     private var gpu: GPUContext!
     private var overlay: OverlayWindow?
+    private var lens: LensWindow?
+    private var jellyShown = true             // false while the engine is in passthrough
+    private var lensShown = false             // the lens window carries the cursor lens in passthrough
     private var engine: JellyEngine?
     private var panel: SettingsPanel!
     private var icon: MenuBarIcon!
@@ -71,10 +74,22 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     /// Show the overlay once a fresh frame is up, and keep it in front. (Cheap on purpose: no window
     /// list scanning, which stalled Mission Control.)
+    /// The engine switched between the jelly overlay and passthrough (also mid switch-off, which
+    /// always brings the overlay back so the implosion is visible).
+    private func applyPresentation(_ shown: Bool, lens useLens: Bool) {
+        jellyShown = shown
+        lensShown = !shown && useLens
+        guard revealed else { return }
+        overlay?.alphaValue = shown ? 1 : 0
+        lens?.alphaValue = lensShown ? 1 : 0
+    }
+
     private func updateOverlayVisibility() {
         guard let overlay = overlay, let engine = engine, !engine.isWindingDown else { return }
-        overlay.alphaValue = revealed ? 1 : 0
+        overlay.alphaValue = (revealed && jellyShown) ? 1 : 0
+        lens?.alphaValue = (revealed && lensShown) ? 1 : 0
         overlay.orderFrontRegardless()
+        lens?.orderFrontRegardless()              // the lens window sits just above the overlay
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -105,6 +120,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         engine?.frames.stop()
         overlay?.metalView.isPaused = true
         overlay?.orderOut(nil)
+        lens?.orderOut(nil)
         cursor.setHidden(false)
         guard let screen = NSScreen.screens.first else { return }
         let display = DisplayInfo(screen: screen)
@@ -115,8 +131,13 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
         let overlay = OverlayWindow(display: display, device: gpu.device)
         overlay.metalView.delegate = engine
+        let lens = LensWindow(side: engine.lensRect(around: [0.5, 0.5]).frame.width, device: gpu.device, level: overlay.level)
+        engine.lensView = lens.metalView
+        engine.onPositionLens = { [weak lens] frame in lens?.setFrame(frame, display: false) }
+        engine.onPresentation = { [weak self] shown, lens in self?.applyPresentation(shown, lens: lens) }
         self.engine = engine
         self.overlay = overlay
+        self.lens = lens
         wasEnabled = false
         applyRunState()
     }
@@ -138,7 +159,11 @@ final class AppController: NSObject, NSApplicationDelegate {
             engine.reset(wobble: switchedOn)
             engine.animationOrigin = iconOrigin(engine)
             revealed = false
+            jellyShown = true
+            lensShown = false
             overlay.alphaValue = 0                    // shown only once a fresh frame is drawn
+            lens?.alphaValue = 0
+            lens?.orderFrontRegardless()              // must be on screen for the capture to exclude it
             engine.onFirstDraw = { [weak self] in self?.revealed = true; self?.updateOverlayVisibility() }
             overlay.orderFrontRegardless()
             overlay.metalView.isPaused = false
@@ -158,6 +183,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                 self.revealed = false
                 overlay.metalView.isPaused = true
                 overlay.orderOut(nil)
+                self.lens?.orderOut(nil)
                 engine.frames.stop()
                 self.cursor.setHidden(false)
             }
@@ -174,10 +200,10 @@ final class AppController: NSObject, NSApplicationDelegate {
         return engine.display.uv(NSPoint(x: f.midX, y: f.midY))
     }
 
-    /// Windows hidden from the capture: only the overlay itself. Everything else — the menu bar,
-    /// our icon, the settings popup — is captured and jellied.
+    /// Windows hidden from the capture: the overlay (first — required) and the lens window.
+    /// Everything else — the menu bar, our icon, the settings popup — is captured and jellied.
     private func excludedWindowIDs() -> [CGWindowID] {
-        overlay.map { [CGWindowID($0.windowNumber)] } ?? []
+        [overlay, lens].compactMap { $0 }.map { CGWindowID($0.windowNumber) }
     }
 
     private func fail(_ message: String) {

@@ -47,6 +47,8 @@ struct CompositeParams {
     var mouse = SIMD2<Float>(0, 0)
     var lensStrength: Float = 0
     var popStrength: Float = 0
+    var uvOrigin = SIMD2<Float>(0, 0)
+    var uvScale = SIMD2<Float>(1, 1)
 }
 
 enum GPUTypes {
@@ -56,6 +58,6 @@ enum GPUTypes {
         precondition(MemoryLayout<SimParams>.stride == 72, "SimParams layout drifted from Shaders.metal")
         precondition(MemoryLayout<Impulse>.stride == 32, "Impulse layout drifted from Shaders.metal")
         precondition(MemoryLayout<MotionParams>.stride == 16, "MotionParams layout drifted from Shaders.metal")
-        precondition(MemoryLayout<CompositeParams>.stride == 48, "CompositeParams layout drifted from Shaders.metal")
+        precondition(MemoryLayout<CompositeParams>.stride == 64, "CompositeParams layout drifted from Shaders.metal")
     }
 }

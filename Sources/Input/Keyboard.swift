@@ -5,58 +5,95 @@ struct KeyPress {
     let isRepeat: Bool
 }
 
-/// Key presses WITHOUT any permission: polls which keys are physically down
-/// (`CGEventSource.keyState`) 240×/s and reports each key as it goes down, plus auto-repeat while
-/// held (spotted via the system's last-key-event timer). No event tap, no prompts, no rate limit.
-/// Also handles the ⌃⌥J shortcut.
+/// Key presses WITHOUT any permission, by polling the keyboard's physical state.
+///
+/// Why it's built this way (each point fixes a real failure):
+/// • A key press first bumps the system's "seconds since last key-down" timer, and only a moment
+///   later shows up as "down" in the per-key state. A poll landing in that gap used to emit an
+///   unknown-key (centre) hit — or, worse, stop looking and miss the key entirely. Now every key
+///   event opens a short watch window, and the centre fallback only fires if no key shows up in it.
+/// • Polling ran on a main-thread Timer, which macOS coalesces and App Nap throttles for a
+///   background menu-bar app, so presses arrived late or not at all. It now runs on its own
+///   high-priority thread with a strict 500 Hz timer, and App Nap is disabled while running.
+/// • Both reads use the HID-level state, so they agree with each other.
 final class KeyboardInput {
     var onHotkey: (() -> Void)?
-    private var timer: Timer?
-    private var down = Set<Int>()
+
+    private let queue = DispatchQueue(label: "jellyscreen.keyboard", qos: .userInteractive)
+    private var timer: DispatchSourceTimer?
+    private var activity: NSObjectProtocol?
+    private let lock = NSLock()
     private var pending: [KeyPress] = []
+
+    // polling-thread state
+    private var down = Set<Int>()
     private var lastSinceKey = Double.infinity
+    private var watchUntil = 0.0          // keep scanning until then after a key event
+    private var unresolvedEvent = false   // a key event we haven't matched to a key yet
     private static let watched = Array(KeyboardLayout.keys.keys)
+    private static let source = CGEventSourceStateID.hidSystemState
+    private static let watchWindow = 0.06
 
     func start() {
-        timer = Timer(timeInterval: 1.0 / 240, repeats: true) { [weak self] _ in self?.poll() }
-        RunLoop.main.add(timer!, forMode: .common)
+        guard timer == nil else { return }
+        activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical],
+                                                         reason: "JellyScreen reacts to input in real time")
+        let t = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
+        t.schedule(deadline: .now(), repeating: .microseconds(2000), leeway: .microseconds(250))
+        t.setEventHandler { [weak self] in self?.poll() }
+        t.resume()
+        timer = t
     }
 
-    /// Presses since the last call. Main thread.
+    /// Presses since the last call. Any thread.
     func drain() -> [KeyPress] {
-        defer { pending.removeAll() }
-        return pending
+        lock.withLock {
+            defer { pending.removeAll() }
+            return pending
+        }
+    }
+
+    private func emit(_ keys: [KeyPress]) {
+        guard !keys.isEmpty else { return }
+        lock.withLock {
+            pending.append(contentsOf: keys)
+            if pending.count > 64 { pending.removeFirst(pending.count - 64) }
+        }
     }
 
     private func poll() {
-        // One cheap call per tick: the system's time since the last key-down. The full key scan
-        // only runs when a key event just happened or a key is still held (to see it released).
-        let since = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+        let now = CACurrentMediaTime()
+        let since = CGEventSource.secondsSinceLastEventType(Self.source, eventType: .keyDown)
         let keyEvent = since < lastSinceKey - 0.0002
         lastSinceKey = since
-        guard keyEvent || !down.isEmpty else { return }
+        if keyEvent {
+            watchUntil = now + Self.watchWindow
+            if unresolvedEvent { emit([KeyPress(code: -1, isRepeat: false)]) }   // an earlier one never resolved
+            unresolvedEvent = true
+        }
+        guard now < watchUntil || !down.isEmpty else {
+            if unresolvedEvent { unresolvedEvent = false; emit([KeyPress(code: -1, isRepeat: false)]) }
+            return
+        }
 
         var nowDown = Set<Int>()
-        for code in Self.watched where CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(code)) {
-            nowDown.insert(code)
-        }
+        for code in Self.watched where CGEventSource.keyState(Self.source, key: CGKeyCode(code)) { nowDown.insert(code) }
         let pressed = nowDown.subtracting(down)
         down = nowDown
 
-        let flags = CGEventSource.flagsState(.combinedSessionState)
-        if pressed.contains(0x26), flags.contains(.maskControl), flags.contains(.maskAlternate), !flags.contains(.maskCommand) {
-            onHotkey?()                                            // ⌃⌥J
-            return
-        }
-        for code in pressed { pending.append(KeyPress(code: code, isRepeat: false)) }
-        if keyEvent && pressed.isEmpty {
-            if nowDown.isEmpty {
-                pending.append(KeyPress(code: -1, isRepeat: false))   // a tap shorter than one poll, or an unmapped key
-            } else {
-                for code in nowDown { pending.append(KeyPress(code: code, isRepeat: true)) }   // auto-repeat
+        if !pressed.isEmpty {
+            unresolvedEvent = false
+            let flags = CGEventSource.flagsState(Self.source)
+            if pressed.contains(0x26), flags.contains(.maskControl), flags.contains(.maskAlternate), !flags.contains(.maskCommand) {
+                DispatchQueue.main.async { [weak self] in self?.onHotkey?() }    // ⌃⌥J
+                return
             }
+            emit(pressed.map { KeyPress(code: $0, isRepeat: false) })
+        } else if keyEvent && !nowDown.isEmpty {
+            // a key-down event with no newly pressed key while keys are held: auto-repeat
+            unresolvedEvent = false
+            emit(nowDown.map { KeyPress(code: $0, isRepeat: true) })
         }
-        if pending.count > 64 { pending.removeFirst(pending.count - 64) }
     }
 }
 
@@ -98,13 +135,15 @@ final class KeyEffects {
         // physical distance from the screen's bottom edge, in key rows (≈19 mm each); row 0 sits
         // ~1.5 rows below the hinge
         let distance = 1.5 + k.row
+        // the hit lands just under the bottom edge (so most of it reaches the screen) — farther
+        // rows sit a little lower and spread wider, and are weaker in proportion to their distance
         let y = 1.0 + Tuning.keyRowSpacing * distance
         let proximity = 1 / (1 + Tuning.keyDistanceFalloff * (distance - 1.5))
         var dv = Tuning.keyDV * strength * proximity
         if key.isRepeat { dv *= 0.7 }
-        let radius = 0.07 + 0.012 * k.row
-        let duration = 0.04 + 0.005 * Double(k.row)
-        let delay = 0.008 * Double(k.row)                     // farther keys arrive a touch later
+        let radius = Tuning.keyRadius + 0.012 * k.row
+        let duration = 0.05 + 0.005 * Double(k.row)
+        let delay = 0.006 * Double(k.row)                     // farther keys arrive a touch later
         // wide keys push across their width
         let span = (k.width - 1) / 15 * Tuning.keyboardWidth
         let count = max(1, Int((k.width / 1.5).rounded()))

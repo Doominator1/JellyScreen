@@ -66,9 +66,15 @@ A separate fine map, with cells of about 4 pt, compares full colour between fram
 
 ## Performance
 
-- **Idle frames are skipped.** If there's no new screen frame, the jelly is at rest (max velocity on the GPU below `Tuning.restVelocity`) and no input changed, `draw` returns before taking a drawable. The window keeps the last frame, which is pixel-identical.
-- **The display shader does one filtered lookup per pixel.** `prepK` packs displacement and divergence per grid cell into a half-float texture after physics, so each pixel does a single hardware-filtered read instead of 20 manual reads. Resting pixels then do a single screen read.
-- **Screen analysis only runs on new frames,** or for about a second of settle passes after the screen stops changing.
+Measured with an offscreen benchmark of the real shaders at 2880×1800 on an M2: the display pass takes about 0.35 ms, physics and preparation 0.2 ms, and analysis under 0.15 ms. JellyScreen's own GPU work is therefore under 1 ms per frame. The real cost of a screen overlay sits in WindowServer, which has to blend a full-screen see-through window over everything and also render the screen again for the capture. The design avoids making it do either when the result wouldn't change:
+
+- **Passthrough.** When the jelly is flat (under `Tuning.restDisplacement`, about 0.4 px), still, and nothing is pending, the overlay would show exactly the real screen. So it's hidden, and WindowServer draws the screen as if JellyScreen weren't running. The cursor lens moves to a tiny `LensWindow` that renders the same shader over the same capture for just that square, so it's pixel-identical. When anything would visibly move, the overlay is rendered first and revealed only once that fresh frame has been presented. Cursor-in-jelly turns passthrough off, because the real cursor would have to come back.
+- **Frames with no change are ignored.** A capture frame whose dirty-rect list is empty changed nothing. Treating it as new would trigger a redraw, which presents, which can trigger another capture frame: a self-sustaining loop.
+- **Idle frames are skipped.** With no new frame, the jelly at rest and no input change, `draw` returns early.
+- **Settle passes stop early.** They stop once the GPU reports no leftover motion or pop-in.
+- **The motion sensor has a deadband.** Force changes too small to move anything visibly are held, so sensor noise can't keep everything busy.
+- **The display shader does one filtered lookup per pixel** of pre-packed render data, and resting pixels take a single-read fast path.
+- **Keyboard polling** runs on its own thread, and the key scan only runs around key events.
 
 ## The motion sensor
 
