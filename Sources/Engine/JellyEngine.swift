@@ -82,6 +82,7 @@ final class JellyEngine: NSObject, MTKViewDelegate {
     private var lastOverlayDraw = 0.0               // last tick that wanted an overlay picture
     private var lastRecovery = 0.0
     private var stallLevel = 0
+    private var lastProbe = 0.0
     /// Called when the overlay's frames stop reaching the screen; the level escalates while it lasts.
     var onOverlayStalled: ((Int) -> Void)?
     /// Called when frames reach the screen again after a stall.
@@ -411,11 +412,16 @@ final class JellyEngine: NSObject, MTKViewDelegate {
             // skipping at two was throwing away 8–17 frames a second.)
             lastOverlayDraw = now                          // wanted a picture (drawn or skipped)
             let drawables = (view.layer as? CAMetalLayer)?.maximumDrawableCount ?? 3
-            if unpresentedOverlayFrames >= drawables && drewFirstFrame && !leaving {
+            if stallLevel >= 2 && now - lastProbe < 0.25 {
+                // WindowServer isn't showing our frames (e.g. a Mission Control drag): don't keep
+                // rendering 60 full-screen frames nobody sees — just probe a few times a second
+                Diag.count("render.stalledSkip")
+            } else if unpresentedOverlayFrames >= drawables && drewFirstFrame && !leaving {
                 Diag.count("render.skipBusy")
             } else {
                 pendingJob = RenderJob(view: view, frame: frame, cursor: cursorImage?.texture, look: look)
                 view.draw()
+                lastProbe = now
                 Diag.count("render.overlay")
             }
             var then: [() -> Void] = []
@@ -451,6 +457,7 @@ final class JellyEngine: NSObject, MTKViewDelegate {
         lastOverlayOnScreen = now                         // give the recovery step time to work
         unpresentedOverlayFrames = 0
         stallLevel += 1
+        if stallLevel == 2 { frames.setThrottled(true) }
         Log.info("overlay frames aren't reaching the screen — recovering (step \(stallLevel))")
         onOverlayStalled?(stallLevel)
     }
@@ -481,6 +488,7 @@ final class JellyEngine: NSObject, MTKViewDelegate {
                         if self.stallLevel > 0 {
                             Log.debug("overlay frames reach the screen again")
                             self.stallLevel = 0
+                            self.frames.setThrottled(false)
                             self.onOverlayRecovered?()
                         }
                     }

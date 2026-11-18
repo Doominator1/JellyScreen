@@ -86,6 +86,22 @@ final class FrameSource: NSObject, SCStreamOutput, SCStreamDelegate {
         connect(gen)
     }
 
+    private var config: SCStreamConfiguration?
+    private var throttled = false
+
+    /// Slow the capture to 10 fps while the overlay can't be shown anyway (e.g. while a window is
+    /// dragged in Mission Control), so it doesn't compete with WindowServer; restore when it can.
+    func setThrottled(_ on: Bool) {
+        let (s, cfg, fps): (SCStream?, SCStreamConfiguration?, Int) = lock.withLock {
+            guard throttled != on, let c = config, let d = display else { return (nil, nil, 0) }
+            throttled = on
+            return (stream, c, on ? 10 : d.maxFPS)
+        }
+        guard let s = s, let cfg = cfg else { return }
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
+        Task { try? await s.updateConfiguration(cfg) }
+    }
+
     func stop() {
         lock.withLock {
             wanted = false
@@ -162,6 +178,7 @@ final class FrameSource: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(display.maxFPS))
         cfg.queueDepth = 6                 // we hold ~4 frames (latest + in-flight GPU work)
         cfg.showsCursor = false            // the cursor is either the real one, or drawn by us
+        lock.withLock { config = cfg; throttled = false }
         let s = SCStream(filter: filter, configuration: cfg, delegate: self)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         lock.withLock { candidate = s }

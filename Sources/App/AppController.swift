@@ -95,15 +95,16 @@ final class AppController: NSObject, NSApplicationDelegate {
     // MARK: - Overlay recovery
 
     /// WindowServer stopped showing the overlay's frames (measured after dragging a window in Mission
-    /// Control). Step 1 re-attaches the window; from step 2 on, a brand-new drawing view replaces the
-    /// old one (retried about once a second while it lasts). A fresh view holds no old picture, so even
-    /// before its frames show up there's never a frozen image — just the real screen.
+    /// Control). Step 1 re-attaches the window; step 2 swaps in one brand-new drawing view (it holds no
+    /// old picture, so there's never a frozen image — just the real screen). After that the engine only
+    /// probes a few times a second and the capture slows to 10 fps until frames show again: repeated
+    /// view swaps (≈85 MB of buffers each) were making Mission Control itself stutter.
     private func recoverOverlay(_ level: Int) {
         guard let overlay = overlay else { return }
         if level == 1 {
             overlay.orderOut(nil)
             overlay.orderFrontRegardless()
-        } else if level == 2 || level % 4 == 0 {
+        } else if level == 2 {
             _ = overlay.replaceMetalView()
             Log.debug("overlay: fresh drawing view")
         }
