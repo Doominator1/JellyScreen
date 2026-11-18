@@ -15,6 +15,7 @@ final class CursorLayer {
     }
 
     private(set) var isHidden = false
+    private var hideCount = 0               // CGDisplayHideCursor calls to undo when showing again
     private let canHideInBackground: Bool
     private var isVisibleFn: (@convention(c) () -> Int32)?
     private var lastCheck = 0.0
@@ -46,12 +47,18 @@ final class CursorLayer {
             let now = CACurrentMediaTime()
             if now - lastCheck > 0.05, let visible = isVisibleFn {
                 lastCheck = now
-                if visible() != 0 { CGDisplayHideCursor(CGMainDisplayID()) }
+                if visible() != 0 && hideCount < 8 { CGDisplayHideCursor(CGMainDisplayID()); hideCount += 1 }
             }
             return
         }
         guard target != isHidden else { return }
-        if target { CGDisplayHideCursor(CGMainDisplayID()) } else { CGDisplayShowCursor(CGMainDisplayID()) }
+        if target {
+            CGDisplayHideCursor(CGMainDisplayID())
+            hideCount = 1
+        } else {
+            for _ in 0..<max(hideCount, 1) { CGDisplayShowCursor(CGMainDisplayID()) }
+            hideCount = 0
+        }
         isHidden = target
     }
 

@@ -29,7 +29,7 @@ struct SimParams {
     float  swirl;          // gyro yaw rate
     float  inertGain;      // screen motion: acceleration → inertia (lurch on start, fling on stop)
     float  carryGain;      // screen motion: moving things drag the jelly with them
-    float  pad0;
+    float  freshGain;      // newly appeared content (a typed letter) pops in
     float  dt;             // physics substep (s)
     int    impulseCount;
 };
@@ -57,6 +57,9 @@ struct CompositeParams {
     float  shine;          // specular highlight intensity
     float  fringe;         // colour dispersion
     int    cursorOn;
+    float  lensRadius;     // the soft lens that always sits under the cursor (height units)
+    float2 mouse;          // uv
+    float  lensStrength;   // 0 = off
     float  pad;
 };
 
@@ -211,11 +214,12 @@ kernel void motionK(texture2d<float, access::read>  flow     [[texture(0)]],
 kernel void spreadK(texture2d<float, access::read>  state  [[texture(0)]],
                     texture2d<float, access::read>  habit  [[texture(1)]],
                     texture2d<float, access::write> forces [[texture(2)]],
+                    texture2d<float, access::write> fresh  [[texture(3)]],
                     uint2 gid [[thread_position_in_grid]]) {
     int w = int(state.get_width()), h = int(state.get_height());
     if (int(gid.x) >= w || int(gid.y) >= h) return;
     float4 acc = float4(0);
-    float wsum = 0;
+    float wsum = 0, fsum = 0, fw = 0;
     for (int dy = -4; dy <= 4; dy++) {
         for (int dx = -4; dx <= 4; dx++) {
             uint2 q = uint2(clamp(int2(gid) + int2(dx, dy), int2(0), int2(w - 1, h - 1)));
@@ -224,9 +228,16 @@ kernel void spreadK(texture2d<float, access::read>  state  [[texture(0)]],
             float gate = 1.0 / (1.0 + pow(hb.z * 0.15, 2.0));
             acc += float4(s.zw, s.xy) * gate * wt;
             wsum += wt;
+            if (abs(dx) <= 1 && abs(dy) <= 1) {          // fresh content stays local: a letter, not a region
+                float fwt = (dx == 0 && dy == 0) ? 2.0 : 1.0;
+                // only genuinely new, isolated content — busy regions (video) are already habituated
+                fsum += hb.x * gate * fwt;
+                fw += fwt;
+            }
         }
     }
     forces.write(acc / wsum, gid);
+    fresh.write(float4(fsum / fw, 0, 0, 0), gid);
 }
 
 // MARK: - Physics
@@ -234,6 +245,7 @@ kernel void spreadK(texture2d<float, access::read>  state  [[texture(0)]],
 kernel void stepK(texture2d<float, access::read>  src    [[texture(0)]],
                   texture2d<float, access::write> dst    [[texture(1)]],
                   texture2d<float, access::read>  forces [[texture(2)]],
+                  texture2d<float, access::read>  fresh  [[texture(3)]],
                   constant SimParams& p [[buffer(0)]],
                   constant Impulse* imps [[buffer(1)]],
                   uint2 gid [[thread_position_in_grid]]) {
@@ -280,6 +292,15 @@ kernel void stepK(texture2d<float, access::read>  src    [[texture(0)]],
     // on past the stopping point, and the springs then wobble it home
     float4 m = bilerp(forces, uv);
     force += m.zw * p.carryGain - m.xy * p.inertGain;
+
+    // fresh content phases in: where something new appears (a typed letter, a notification), the
+    // jelly briefly swells outward from it. Small, local, and saturating so a big change doesn't slam.
+    float2 cf = 1.0 / float2(fresh.get_width(), fresh.get_height());
+    float fx = bilerp(fresh, uv + float2(cf.x, 0)).x - bilerp(fresh, uv - float2(cf.x, 0)).x;
+    float fy = bilerp(fresh, uv + float2(0, cf.y)).x - bilerp(fresh, uv - float2(0, cf.y)).x;
+    float2 fg = float2(fx, fy);
+    float fl = length(fg);
+    force += -fg / (fl + 1e-5) * tanh(fl * 12.0) * p.freshGain;
 
     v += force * p.dt;
     d += v * p.dt;
@@ -328,6 +349,17 @@ fragment float4 fs(VOut in [[stage_in]],
                    constant CompositeParams& cp [[buffer(0)]]) {
     constexpr sampler ss(filter::linear, address::clamp_to_edge);
     float2 uv = in.uv;
+
+    // a soft lens always rides under the cursor: content gently magnifies toward its centre
+    if (cp.lensStrength > 0.0) {
+        float aspect = float(scr.get_width()) / float(scr.get_height());
+        float2 q = (uv - cp.mouse) * float2(aspect, 1.0);
+        float r = length(q) / cp.lensRadius;
+        if (r < 1.0) {
+            float k = cp.lensStrength * (1.0 - r * r) * (1.0 - r * r);
+            uv = cp.mouse + (uv - cp.mouse) * (1.0 - k);
+        }
+    }
 
     float2 px  = 2.5 / float2(fld.get_width(), fld.get_height());   // wide footprint: smooth shading
     float2 d   = bilerp(fld, uv).xy;

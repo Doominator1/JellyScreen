@@ -9,6 +9,8 @@ import Metal
 final class MotionAnalyzer {
     /// xy = acceleration (uv/s²), zw = velocity (uv/s); blurred and habituation-gated.
     private(set) var forces: MTLTexture
+    /// x = freshly appeared content (lightly blurred, habituated).
+    private(set) var fresh: MTLTexture
 
     private let gpu: GPUContext
     private let lumaPSO, flowPSO, mergePSO, motionPSO, spreadPSO: MTLComputePipelineState
@@ -31,16 +33,16 @@ final class MotionAnalyzer {
               let ff = t(.rgba32Float, w, h), let fc = t(.rgba32Float, cw, ch), let mg = t(.rgba32Float, w, h),
               let s0 = t(.rgba32Float, w, h), let s1 = t(.rgba32Float, w, h),
               let h0 = t(.rgba32Float, w, h), let h1 = t(.rgba32Float, w, h),
-              let fo = t(.rgba32Float, w, h) else { return nil }
+              let fo = t(.rgba32Float, w, h), let fr = t(.rgba32Float, w, h) else { return nil }
         lumaFine = a; lumaFinePrev = b; lumaCoarse = c; lumaCoarsePrev = d
         flowFine = ff; flowCoarse = fc; merged = mg
         state = s0; stateNext = s1; habit = h0; habitNext = h1
-        forces = fo
+        forces = fo; fresh = fr
     }
 
     func clear(_ ce: MTLComputeCommandEncoder) {
         gpu.clear(ce, [lumaFine, lumaFinePrev, lumaCoarse, lumaCoarsePrev, flowFine, flowCoarse, merged,
-                       state, stateNext, habit, habitNext, forces])
+                       state, stateNext, habit, habitNext, forces, fresh])
         seeded = false
     }
 
@@ -75,7 +77,7 @@ final class MotionAnalyzer {
 
         ce.setComputePipelineState(spreadPSO)
         ce.setTexture(state, index: 0); ce.setTexture(habit, index: 1)
-        ce.setTexture(forces, index: 2)
+        ce.setTexture(forces, index: 2); ce.setTexture(fresh, index: 3)
         gpu.dispatch(ce, over: forces)
     }
 

@@ -28,6 +28,7 @@ final class JellySimulation {
 
         ce.setComputePipelineState(stepPSO)
         ce.setTexture(motion.forces, index: 2)
+        ce.setTexture(motion.fresh, index: 3)
         ce.setBytes(&p, length: MemoryLayout<SimParams>.stride, index: 0)
         imps.withUnsafeBytes { ce.setBytes($0.baseAddress!, length: $0.count, index: 1) }
         for _ in 0..<steps {

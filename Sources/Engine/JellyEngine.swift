@@ -153,6 +153,7 @@ final class JellyEngine: NSObject, MTKViewDelegate {
         let motionGain = settings.strength(Prefs.motionOn, Prefs.motion) * gain
         params.inertGain = Tuning.motionInertia * motionGain
         params.carryGain = Tuning.motionCarry * motionGain
+        params.freshGain = Tuning.motionFresh * motionGain
 
         // haptics (from last frame's GPU stats)
         let (speed, accel) = stats.read()
@@ -228,6 +229,9 @@ final class JellyEngine: NSObject, MTKViewDelegate {
         var look = CompositeParams()
         look.shine = settings.strength(Prefs.shineOn, Prefs.shine) * Tuning.shine
         look.fringe = settings.strength(Prefs.fringeOn, Prefs.fringe) * Tuning.fringe
+        look.mouse = pointer.position
+        look.lensRadius = Tuning.cursorLensRadius
+        look.lensStrength = min(Tuning.cursorLens * settings.strength(Prefs.mouseOn, Prefs.mouse), 0.3)
         if let c = cursorImage {
             let size = SIMD2<Float>(Float(display.frame.width), Float(display.frame.height))
             look.cursorOn = 1

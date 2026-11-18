@@ -5,8 +5,10 @@
 #   ./build.sh            build
 #   ./build.sh --open     build, then launch it
 #
-# Signing: ad-hoc by default. Set SIGN_IDENTITY to a certificate name to sign with it instead
-# (a stable identity keeps macOS privacy permissions across rebuilds).
+# Signing: with a stable local identity ("JellyScreen Local Signing", created in your login
+# keychain on first build) so macOS keeps Screen Recording / Input Monitoring permissions across
+# rebuilds — an ad-hoc signature changes every build and macOS forgets the permissions.
+# Set SIGN_IDENTITY to use your own certificate instead, or SIGN_IDENTITY=- for ad-hoc.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -72,9 +74,31 @@ cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Resources/Shaders.metal "$APP/Contents/Resources/"
 cp "$ICNS" "$APP/Contents/Resources/AppIcon.icns"
 
-step "Signing (${SIGN_IDENTITY:-ad-hoc})"
-codesign --force --sign "${SIGN_IDENTITY:--}" "$APP/Contents/MacOS/${APP_NAME}SensorHelper"
-codesign --force --sign "${SIGN_IDENTITY:--}" "$APP"
+LOCAL_IDENTITY="JellyScreen Local Signing"
+ensure_local_identity() {
+    security find-certificate -c "$LOCAL_IDENTITY" >/dev/null 2>&1 && return 0
+    step "Creating the local signing identity (one time)"
+    local tmp; tmp="$(mktemp -d)"
+    openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=$LOCAL_IDENTITY" \
+        -keyout "$tmp/key.pem" -out "$tmp/cert.pem" \
+        -addext "keyUsage=critical,digitalSignature" -addext "extendedKeyUsage=critical,codeSigning" >/dev/null 2>&1
+    # -legacy / PBE-SHA1-3DES: the keychain can't read OpenSSL 3+'s default PKCS#12 encryption
+    openssl pkcs12 -export -legacy -inkey "$tmp/key.pem" -in "$tmp/cert.pem" -name "$LOCAL_IDENTITY" \
+        -out "$tmp/id.p12" -passout pass:jellyscreen 2>/dev/null \
+      || openssl pkcs12 -export -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 -inkey "$tmp/key.pem" \
+        -in "$tmp/cert.pem" -name "$LOCAL_IDENTITY" -out "$tmp/id.p12" -passout pass:jellyscreen
+    security import "$tmp/id.p12" -P jellyscreen -T /usr/bin/codesign >/dev/null
+    rm -rf "$tmp"
+}
+
+IDENTITY="${SIGN_IDENTITY:-}"
+if [[ -z "$IDENTITY" ]]; then
+    if ensure_local_identity; then IDENTITY="$LOCAL_IDENTITY"; else IDENTITY="-"; fi
+fi
+step "Signing ($([[ "$IDENTITY" == "-" ]] && echo ad-hoc || echo "$IDENTITY"))"
+sign() { codesign --force --sign "$IDENTITY" "$1" 2>/dev/null || { echo "  (falling back to ad-hoc)"; codesign --force --sign - "$1"; }; }
+sign "$APP/Contents/MacOS/${APP_NAME}SensorHelper"
+sign "$APP"
 
 step "Done: $APP ($(lipo -archs "$APP/Contents/MacOS/$APP_NAME"))"
 if [[ "${1:-}" == "--open" ]]; then open "$APP"; fi

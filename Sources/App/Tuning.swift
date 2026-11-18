@@ -20,7 +20,9 @@ enum Tuning {
     static let mouseDrag: Float = 5.6
     static let mouseVelocityClamp: Float = 8
     static let mouseVelocityDeadzone: Float = 0.02   // uv/s: a resting hand never drags the jelly
-    static let pressDent: Float = 1.6          // continuous dent while pressed, × pressure
+    static let pressDent: Float = 5.0          // dent while pressed, × pressure: press harder, sink deeper
+    static let cursorLensRadius: Float = 0.045 // the soft lens that always rides under the cursor
+    static let cursorLens: Float = 0.12        // its magnification (× Mouse slider)
     static let clickDV: Float = 0.35           // × (0.5 + pressure)
     static let clickRadius: Float = 0.11
     static let forceClickDV: Float = 0.45
@@ -34,6 +36,7 @@ enum Tuning {
     // MARK: Screen motion
     static let motionCarry: Float = 9.0        // velocity → moving things drag the jelly along
     static let motionInertia: Float = 1.1      // acceleration → lurch on start, fling on stop
+    static let motionFresh: Float = 0.8        // new content (a typed letter) swells in
     static let habituationRate: Float = 1.0    // 1/s
     static let settleAfterFrames = 3           // no new frame for this many display frames → "held still"
     static let settleForFrames = 60            // keep settling the motion state this long
