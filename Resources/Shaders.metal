@@ -403,15 +403,20 @@ kernel void prepK(texture2d<float, access::read>  fld [[texture(0)]],
     out.write(float4(fld.read(gid).xy, div, 0), gid);
 }
 
-// Max |zw| (velocity) over the jelly into acc[2], ×1e6 — lets the CPU tell when it's at rest.
+// Max magnitude over a texture into acc[sel.x], ×1e6 — lets the CPU tell when things are at rest.
+// sel.y: 0 = |xy|, 1 = |zw|, 2 = max(|xy|, |zw|).
 kernel void maxK(texture2d<float, access::read> t [[texture(0)]],
                  device atomic_uint* acc [[buffer(0)]],
+                 constant uint2& sel [[buffer(1)]],
                  uint2 gid [[thread_position_in_grid]],
                  uint lane [[thread_index_in_simdgroup]]) {
     float e = 0.0;
-    if (gid.x < t.get_width() && gid.y < t.get_height()) e = length(t.read(gid).zw);
+    if (gid.x < t.get_width() && gid.y < t.get_height()) {
+        float4 v = t.read(gid);
+        e = sel.y == 0 ? length(v.xy) : sel.y == 1 ? length(v.zw) : max(length(v.xy), length(v.zw));
+    }
     float m = simd_max(e);
-    if (lane == 0) atomic_fetch_max_explicit(&acc[2], uint(min(m * 1e6, 4e9)), memory_order_relaxed);
+    if (lane == 0) atomic_fetch_max_explicit(&acc[sel.x], uint(min(m * 1e6, 4e9)), memory_order_relaxed);
 }
 
 // Sum of |xy| (sel.y = 0) or |zw| (sel.y = 1) over a texture into acc[sel.x], fixed point ×1000.

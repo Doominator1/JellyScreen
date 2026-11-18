@@ -21,6 +21,8 @@ final class CursorLayer {
     private var lastCheck = 0.0
     private var image: Image?
     private var imageKey: Int?
+    /// Bumps whenever the cursor image changes, so the engine only redraws for real changes.
+    private(set) var imageVersion = 0
     private var lastPoll = 0.0
 
     init() {
@@ -96,5 +98,6 @@ final class CursorLayer {
         tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: data, bytesPerRow: w * 4)
         image = Image(texture: tex, hotSpot: cursor.hotSpot, size: ns.size)
         imageKey = key
+        imageVersion += 1
     }
 }

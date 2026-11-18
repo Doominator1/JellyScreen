@@ -49,7 +49,7 @@ enum Tuning {
     // MARK: Idle (skips frames where nothing would change on screen)
     static let restVelocity: Float = 2e-4      // uv/s: below this everywhere, the jelly counts as at rest
     static let quietFramesBeforeIdle = 4       // GPU stats lag a few frames; wait this many quiet ones
-    static let cursorRefresh = 0.1             // s: redraw at least this often with the cursor in the jelly
+    static let settleActivity: Float = 0.003   // max leftover motion force / pop displacement that counts as settled
 
     // MARK: Motion sensor
     static let tilt: Float = 10

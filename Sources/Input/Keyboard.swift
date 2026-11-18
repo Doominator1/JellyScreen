@@ -29,16 +29,19 @@ final class KeyboardInput {
     }
 
     private func poll() {
+        // One cheap call per tick: the system's time since the last key-down. The full key scan
+        // only runs when a key event just happened or a key is still held (to see it released).
+        let since = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+        let keyEvent = since < lastSinceKey - 0.0002
+        lastSinceKey = since
+        guard keyEvent || !down.isEmpty else { return }
+
         var nowDown = Set<Int>()
         for code in Self.watched where CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(code)) {
             nowDown.insert(code)
         }
         let pressed = nowDown.subtracting(down)
         down = nowDown
-
-        let since = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
-        let keyEvent = since < lastSinceKey - 0.0002
-        lastSinceKey = since
 
         let flags = CGEventSource.flagsState(.combinedSessionState)
         if pressed.contains(0x26), flags.contains(.maskControl), flags.contains(.maskAlternate), !flags.contains(.maskCommand) {
