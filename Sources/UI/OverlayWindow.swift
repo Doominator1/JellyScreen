@@ -27,12 +27,10 @@ final class OverlayWindow: NSWindow {
         metalView.framebufferOnly = true
         metalView.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         metalView.layer?.isOpaque = false
-        // driven by the app's own display link (so the engine keeps running while this window is
-        // off screen during passthrough), not by MTKView's internal timer
+        // the app's display link drives frames (so the engine keeps running while this window is off
+        // screen); each picture is drawn by calling draw() on this view
         metalView.isPaused = true
         metalView.enableSetNeedsDisplay = false
-        // present in step with window changes (see JellyEngine: no presented-handlers needed)
-        (metalView.layer as? CAMetalLayer)?.presentsWithTransaction = true
         contentView = metalView
     }
 

@@ -26,8 +26,6 @@ final class LensWindow: NSWindow {
         metalView.layer?.isOpaque = false
         metalView.isPaused = true                    // drawn on demand by the engine
         metalView.enableSetNeedsDisplay = false
-        // present in step with window changes (see JellyEngine: no presented-handlers needed)
-        (metalView.layer as? CAMetalLayer)?.presentsWithTransaction = true
         contentView = metalView
     }
 

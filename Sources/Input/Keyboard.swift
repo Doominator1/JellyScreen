@@ -27,6 +27,11 @@ final class KeyboardInput {
     // polling-thread state
     private var downSince: [Int: Double] = [:]      // key → when it went down
     private var lastRepeat: [Int: Double] = [:]
+    private var ignored = Set<Int>()                 // stuck keys: ignored until they read up
+    private var primed = false
+    /// A key "held" longer than this is assumed stuck (a lost key-up — remote-control and automation
+    /// tools can leave one behind), so it stops repeating until it's released.
+    private static let stuckAfter = 6.0
     private static let watched = Array(KeyboardLayout.keys.keys)
     private static let pollHz = 250.0
 
@@ -63,6 +68,18 @@ final class KeyboardInput {
         var presses: [KeyPress] = []
         for code in Self.watched {
             let isDown = CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(code))
+            if !primed && isDown { ignored.insert(code) }    // already down at start: not a press
+            if ignored.contains(code) {
+                if !isDown { ignored.remove(code) }
+                continue
+            }
+            if isDown, let t0 = downSince[code], now - t0 > Self.stuckAfter {
+                ignored.insert(code)
+                downSince[code] = nil
+                lastRepeat[code] = nil
+                Log.debug("key \(code) looks stuck (held > \(Int(Self.stuckAfter)) s): ignoring it until it's released")
+                continue
+            }
             if isDown, downSince[code] == nil {
                 downSince[code] = now
                 presses.append(KeyPress(code: code, isRepeat: false))
@@ -78,6 +95,7 @@ final class KeyboardInput {
                 }
             }
         }
+        primed = true
         guard !presses.isEmpty else { return }
         if presses.contains(where: { $0.code == 0x26 && !$0.isRepeat }) {
             let flags = CGEventSource.flagsState(.combinedSessionState)

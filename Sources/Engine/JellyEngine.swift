@@ -67,6 +67,12 @@ final class JellyEngine: NSObject, MTKViewDelegate {
     var onPresentation: ((Bool, Bool) -> Void)?
     /// Called just before passthrough starts: move the lens window to this frame.
     var onPositionLens: ((NSRect) -> Void)?
+    /// Called just before leaving passthrough: put the overlay back on screen, still invisible.
+    var onPrepareOverlay: (() -> Void)?
+
+    private struct RenderJob { let view: MTKView; let frame: CapturedFrame?; let cursor: MTLTexture?; let look: CompositeParams }
+    private var pendingJob: RenderJob?
+    private var pendingVisibility: (() -> Void)?
     private var lastCursorVersion = -1
 
     init?(gpu: GPUContext, display: DisplayInfo, inputs: EngineInputs) {
@@ -121,7 +127,13 @@ final class JellyEngine: NSObject, MTKViewDelegate {
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
-    func draw(in view: MTKView) {
+
+    /// One frame of the engine, driven by the app's display link (also while the overlay is off
+    /// screen). Pictures are drawn through each view's own `draw()` → `draw(in:)` below: presenting
+    /// a drawable grabbed outside that path was measured to reach the screen 0 times out of 123.
+    func tick(overlay view: MTKView) {
+        // window changes decided last tick: that tick's picture is on screen now
+        if let apply = pendingVisibility { pendingVisibility = nil; apply() }
         guard settings[Prefs.enabled] || isWindingDown else { return }
 
         let now = CACurrentMediaTime()
@@ -367,27 +379,21 @@ final class JellyEngine: NSObject, MTKViewDelegate {
         let leaving = !wantPassthrough && passthrough
         passthrough = wantPassthrough
 
-        // Both views' layers use presentsWithTransaction: the frame is presented on this thread after
-        // the GPU has scheduled it, and any window change made right after lands in the SAME screen
-        // update. (Presented-handlers proved unusable here — they never fired for these windows.)
-        var present: MTLDrawable?
-        var afterPresent: (() -> Void)?
+        cmd.commit()
 
         if !passthrough {
             // full overlay
-            if let rpd = view.currentRenderPassDescriptor, let drawable = view.currentDrawable {
-                compositor.encode(cmd, rpd, screen: frame?.texture, renderField: sim.renderField,
-                                  pop: motion.popDisplacement, cursor: cursorImage?.texture, params: look)
-                Diag.count("render.overlay")
-                present = drawable
-                if leaving { afterPresent = { [weak self] in self?.onPresentation?(true, false) } }
-            }
+            if leaving { onPrepareOverlay?() }             // back on screen (still invisible) so it can draw
+            pendingJob = RenderJob(view: view, frame: frame, cursor: cursorImage?.texture, look: look)
+            view.draw()
+            Diag.count("render.overlay")
+            var then: [() -> Void] = []
+            if leaving { then.append { [weak self] in self?.onPresentation?(true, false) } }
             if frame != nil && !drewFirstFrame {
                 drewFirstFrame = true
-                let reveal = onFirstDraw
-                let prior = afterPresent
-                afterPresent = { prior?(); reveal?() }
+                if let reveal = onFirstDraw { then.append(reveal) }
             }
+            if !then.isEmpty { pendingVisibility = { then.forEach { $0() } } }
         } else if look.lensStrength > 0, let lens = lensView,
                   entering || analyzeImage != nil || redrawLens {
             // passthrough with the cursor lens: draw just the little square around the cursor
@@ -395,23 +401,31 @@ final class JellyEngine: NSObject, MTKViewDelegate {
             if entering { onPositionLens?(r.frame) }
             look.uvOrigin = r.uvOrigin
             look.uvScale = r.uvSize
+            pendingJob = RenderJob(view: lens, frame: frame, cursor: nil, look: look)
+            lens.draw()
             Diag.count("render.lens")
-            if let rpd = lens.currentRenderPassDescriptor, let drawable = lens.currentDrawable {
-                compositor.encode(cmd, rpd, screen: frame?.texture, renderField: sim.renderField,
-                                  pop: motion.popDisplacement, cursor: nil, params: look)
-                present = drawable
-                if entering { afterPresent = { [weak self] in self?.onPresentation?(false, true) } }
-            }
+            if entering { pendingVisibility = { [weak self] in self?.onPresentation?(false, true) } }
         } else if entering {
-            afterPresent = { [weak self] in self?.onPresentation?(false, false) }
+            pendingVisibility = { [weak self] in self?.onPresentation?(false, false) }
         }
+    }
 
-        cmd.commit()
-        if let d = present {
-            cmd.waitUntilScheduled()
-            d.present()
+    /// MTKView delegate: draws the picture `tick` prepared for this view.
+    func draw(in view: MTKView) {
+        guard let job = pendingJob, job.view === view,
+              let cmd = gpu.queue.makeCommandBuffer(),
+              let rpd = view.currentRenderPassDescriptor, let drawable = view.currentDrawable else { return }
+        pendingJob = nil
+        compositor.encode(cmd, rpd, screen: job.frame?.texture, renderField: sim.renderField,
+                          pop: motion.popDisplacement, cursor: job.cursor, params: job.look)
+        let keep = job.frame
+        cmd.addCompletedHandler { _ in _ = keep }          // keep the captured image alive for the GPU
+        if Log.verbose {
+            let name = view === lensView ? "onScreen.lens" : "onScreen.overlay"
+            drawable.addPresentedHandler { d in if d.presentedTime > 0 { Diag.count(name) } }
         }
-        afterPresent?()
+        cmd.present(drawable)
+        cmd.commit()
     }
 
     /// The lens window's square around the cursor: its Cocoa frame (whole points) and its uv rect.

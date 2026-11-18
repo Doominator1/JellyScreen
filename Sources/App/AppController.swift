@@ -110,7 +110,7 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     @objc private func frameTick() {
         guard let engine = engine, let overlay = overlay else { return }
-        engine.draw(in: overlay.metalView)
+        engine.tick(overlay: overlay.metalView)
     }
 
     private func updateOverlayVisibility() {
@@ -162,6 +162,8 @@ final class AppController: NSObject, NSApplicationDelegate {
         overlay.metalView.delegate = engine
         let lens = LensWindow(side: engine.lensRect(around: [0.5, 0.5]).frame.width, device: gpu.device, level: overlay.level)
         engine.lensView = lens.metalView
+        lens.metalView.delegate = engine
+        engine.onPrepareOverlay = { [weak overlay] in overlay?.alphaValue = 0; overlay?.orderFrontRegardless() }
         engine.onPositionLens = { [weak lens] frame in lens?.setFrame(frame, display: false) }
         engine.onPresentation = { [weak self] shown, lens in self?.applyPresentation(shown, lens: lens) }
         self.engine = engine
