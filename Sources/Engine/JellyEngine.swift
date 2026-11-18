@@ -366,41 +366,52 @@ final class JellyEngine: NSObject, MTKViewDelegate {
         let entering = wantPassthrough && !passthrough
         let leaving = !wantPassthrough && passthrough
         passthrough = wantPassthrough
-        let presentation = onPresentation
+
+        // Both views' layers use presentsWithTransaction: the frame is presented on this thread after
+        // the GPU has scheduled it, and any window change made right after lands in the SAME screen
+        // update. (Presented-handlers proved unusable here — they never fired for these windows.)
+        var present: MTLDrawable?
+        var afterPresent: (() -> Void)?
 
         if !passthrough {
             // full overlay
             if let rpd = view.currentRenderPassDescriptor, let drawable = view.currentDrawable {
                 compositor.encode(cmd, rpd, screen: frame?.texture, renderField: sim.renderField,
                                   pop: motion.popDisplacement, cursor: cursorImage?.texture, params: look)
-                // reveal the overlay only once this fresh frame is actually on screen
                 Diag.count("render.overlay")
-                if leaving { drawable.addPresentedHandler { _ in DispatchQueue.main.async { presentation?(true, false) } } }
-                cmd.present(drawable)
+                present = drawable
+                if leaving { afterPresent = { [weak self] in self?.onPresentation?(true, false) } }
             }
             if frame != nil && !drewFirstFrame {
                 drewFirstFrame = true
                 let reveal = onFirstDraw
-                cmd.addCompletedHandler { _ in DispatchQueue.main.async { reveal?() } }
+                let prior = afterPresent
+                afterPresent = { prior?(); reveal?() }
             }
         } else if look.lensStrength > 0, let lens = lensView,
                   entering || analyzeImage != nil || redrawLens {
             // passthrough with the cursor lens: draw just the little square around the cursor
-            if entering { onPositionLens?(lensRect(around: pointer.position).frame) }
             let r = lensRect(around: pointer.position)
+            if entering { onPositionLens?(r.frame) }
             look.uvOrigin = r.uvOrigin
             look.uvScale = r.uvSize
             Diag.count("render.lens")
             if let rpd = lens.currentRenderPassDescriptor, let drawable = lens.currentDrawable {
                 compositor.encode(cmd, rpd, screen: frame?.texture, renderField: sim.renderField,
                                   pop: motion.popDisplacement, cursor: nil, params: look)
-                if entering { drawable.addPresentedHandler { _ in DispatchQueue.main.async { presentation?(false, true) } } }
-                cmd.present(drawable)
+                present = drawable
+                if entering { afterPresent = { [weak self] in self?.onPresentation?(false, true) } }
             }
         } else if entering {
-            DispatchQueue.main.async { presentation?(false, false) }
+            afterPresent = { [weak self] in self?.onPresentation?(false, false) }
         }
+
         cmd.commit()
+        if let d = present {
+            cmd.waitUntilScheduled()
+            d.present()
+        }
+        afterPresent?()
     }
 
     /// The lens window's square around the cursor: its Cocoa frame (whole points) and its uv rect.

@@ -17,6 +17,7 @@ final class LensWindow: NSWindow {
         hasShadow = false
         ignoresMouseEvents = true
         isReleasedWhenClosed = false
+        animationBehavior = .none                    // no fade on show/hide: changes must be instant
         alphaValue = 0
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         metalView.colorPixelFormat = .bgra8Unorm
@@ -25,6 +26,8 @@ final class LensWindow: NSWindow {
         metalView.layer?.isOpaque = false
         metalView.isPaused = true                    // drawn on demand by the engine
         metalView.enableSetNeedsDisplay = false
+        // present in step with window changes (see JellyEngine: no presented-handlers needed)
+        (metalView.layer as? CAMetalLayer)?.presentsWithTransaction = true
         contentView = metalView
     }
 

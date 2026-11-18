@@ -18,6 +18,7 @@ final class OverlayWindow: NSWindow {
         hasShadow = false
         ignoresMouseEvents = true
         isReleasedWhenClosed = false
+        animationBehavior = .none                    // no fade on show/hide: changes must be instant
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         setFrame(display.frame, display: false)
 
@@ -30,6 +31,8 @@ final class OverlayWindow: NSWindow {
         // off screen during passthrough), not by MTKView's internal timer
         metalView.isPaused = true
         metalView.enableSetNeedsDisplay = false
+        // present in step with window changes (see JellyEngine: no presented-handlers needed)
+        (metalView.layer as? CAMetalLayer)?.presentsWithTransaction = true
         contentView = metalView
     }
 
