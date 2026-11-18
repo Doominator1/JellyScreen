@@ -62,6 +62,7 @@ final class FrameSource: NSObject, SCStreamOutput, SCStreamDelegate {
     private var textureCache: CVMetalTextureCache?
     private let queue = DispatchQueue(label: "jellyscreen.capture", qos: .userInteractive)
     private var previousBuffer: CVPixelBuffer?        // last published frame (capture queue only)
+    private var lastCallback = 0.0
 
     init(device: MTLDevice) {
         super.init()
@@ -178,7 +179,14 @@ final class FrameSource: NSObject, SCStreamOutput, SCStreamDelegate {
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, sb.isValid else { return }
         Diag.count("cap.callback")
+        if Log.verbose {
+            let t = CACurrentMediaTime()
+            if lastCallback > 0 { Diag.max("max.captureGap", (t - lastCallback) * 1000) }
+            lastCallback = t
+        }
         // Only complete frames: idle frames carry no new image, and blank/suspended ones can be black.
+        if Log.verbose, let i = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+           let r = i.first?[.status] as? Int { Diag.count("cap.status\(r)") }
         guard let infos = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let rawStatus = infos.first?[.status] as? Int,
               SCFrameStatus(rawValue: rawStatus) == .complete,

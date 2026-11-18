@@ -73,6 +73,19 @@ final class JellyEngine: NSObject, MTKViewDelegate {
     private struct RenderJob { let view: MTKView; let frame: CapturedFrame?; let cursor: MTLTexture?; let look: CompositeParams }
     private var pendingJob: RenderJob?
     private var pendingVisibility: (() -> Void)?
+
+    // Overlay health: frames must actually reach the screen. WindowServer can stop showing them
+    // (measured: after dragging a window in Mission Control every later frame was rendered but
+    // never shown, and one drawable wait blocked the main thread for 1 s).
+    private var unpresentedOverlayFrames = 0
+    private var lastOverlayOnScreen = 0.0
+    private var lastOverlayDraw = 0.0               // last tick that wanted an overlay picture
+    private var lastRecovery = 0.0
+    private var stallLevel = 0
+    /// Called when the overlay's frames stop reaching the screen; the level escalates while it lasts.
+    var onOverlayStalled: ((Int) -> Void)?
+    /// Called when frames reach the screen again after a stall.
+    var onOverlayRecovered: (() -> Void)?
     private var lastCursorVersion = -1
 
     init?(gpu: GPUContext, display: DisplayInfo, inputs: EngineInputs) {
@@ -131,9 +144,17 @@ final class JellyEngine: NSObject, MTKViewDelegate {
     /// One frame of the engine, driven by the app's display link (also while the overlay is off
     /// screen). Pictures are drawn through each view's own `draw()` → `draw(in:)` below: presenting
     /// a drawable grabbed outside that path was measured to reach the screen 0 times out of 123.
+    private var lastTickTime = 0.0
+
     func tick(overlay view: MTKView) {
+        if Log.verbose {
+            let t = CACurrentMediaTime()
+            if lastTickTime > 0 { Diag.max("max.tickGap", (t - lastTickTime) * 1000) }
+            lastTickTime = t
+        }
         // window changes decided last tick: that tick's picture is on screen now
         if let apply = pendingVisibility { pendingVisibility = nil; apply() }
+        checkOverlayHealth(view: view)
         guard settings[Prefs.enabled] || isWindingDown else { return }
 
         let now = CACurrentMediaTime()
@@ -383,10 +404,17 @@ final class JellyEngine: NSObject, MTKViewDelegate {
 
         if !passthrough {
             // full overlay
-            if leaving { onPrepareOverlay?() }             // back on screen (still invisible) so it can draw
-            pendingJob = RenderJob(view: view, frame: frame, cursor: cursorImage?.texture, look: look)
-            view.draw()
-            Diag.count("render.overlay")
+            if leaving { onPrepareOverlay?(); lastOverlayOnScreen = now }   // back on screen (still invisible)
+            // Never block waiting for a drawable: if two frames are still on their way to the screen,
+            // skip this tick's picture (the next one carries the latest state anyway).
+            lastOverlayDraw = now                          // wanted a picture (drawn or skipped)
+            if unpresentedOverlayFrames >= 2 && drewFirstFrame && !leaving {
+                Diag.count("render.skipBusy")
+            } else {
+                pendingJob = RenderJob(view: view, frame: frame, cursor: cursorImage?.texture, look: look)
+                view.draw()
+                Diag.count("render.overlay")
+            }
             var then: [() -> Void] = []
             if leaving { then.append { [weak self] in self?.onPresentation?(true, false) } }
             if frame != nil && !drewFirstFrame {
@@ -410,19 +438,51 @@ final class JellyEngine: NSObject, MTKViewDelegate {
         }
     }
 
+    /// If we've been drawing the overlay for a while but none of it has reached the screen, ask the
+    /// app to recover (escalating), instead of leaving a frozen picture up.
+    private func checkOverlayHealth(view: MTKView) {
+        let now = CACurrentMediaTime()
+        guard !passthrough, drewFirstFrame, lastOverlayDraw - lastOverlayOnScreen > 0.25,
+              now - lastRecovery > 0.25 else { return }
+        lastRecovery = now
+        lastOverlayOnScreen = now                         // give the recovery step time to work
+        unpresentedOverlayFrames = 0
+        stallLevel += 1
+        Log.info("overlay frames aren't reaching the screen — recovering (step \(stallLevel))")
+        onOverlayStalled?(stallLevel)
+    }
+
     /// MTKView delegate: draws the picture `tick` prepared for this view.
     func draw(in view: MTKView) {
-        guard let job = pendingJob, job.view === view,
-              let cmd = gpu.queue.makeCommandBuffer(),
-              let rpd = view.currentRenderPassDescriptor, let drawable = view.currentDrawable else { return }
+        guard let job = pendingJob, job.view === view, let cmd = gpu.queue.makeCommandBuffer() else { return }
+        let waitStart = CACurrentMediaTime()
+        guard let rpd = view.currentRenderPassDescriptor, let drawable = view.currentDrawable else { return }
+        Diag.max("max.drawableWait", (CACurrentMediaTime() - waitStart) * 1000)
         pendingJob = nil
         compositor.encode(cmd, rpd, screen: job.frame?.texture, renderField: sim.renderField,
                           pop: motion.popDisplacement, cursor: job.cursor, params: job.look)
         let keep = job.frame
         cmd.addCompletedHandler { _ in _ = keep }          // keep the captured image alive for the GPU
-        if Log.verbose {
-            let name = view === lensView ? "onScreen.lens" : "onScreen.overlay"
-            drawable.addPresentedHandler { d in if d.presentedTime > 0 { Diag.count(name) } }
+        if view === lensView {
+            if Log.verbose { drawable.addPresentedHandler { d in if d.presentedTime > 0 { Diag.count("onScreen.lens") } } }
+        } else {
+            unpresentedOverlayFrames += 1
+            drawable.addPresentedHandler { [weak self] d in
+                let shown = d.presentedTime > 0
+                if shown { Diag.count("onScreen.overlay") }
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.unpresentedOverlayFrames = max(0, self.unpresentedOverlayFrames - 1)
+                    if shown {
+                        self.lastOverlayOnScreen = CACurrentMediaTime()
+                        if self.stallLevel > 0 {
+                            Log.debug("overlay frames reach the screen again")
+                            self.stallLevel = 0
+                            self.onOverlayRecovered?()
+                        }
+                    }
+                }
+            }
         }
         cmd.present(drawable)
         cmd.commit()

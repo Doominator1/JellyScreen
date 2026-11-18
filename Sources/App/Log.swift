@@ -19,6 +19,13 @@ enum Log {
 enum Diag {
     private static let lock = NSLock()
     private static var counts: [String: Int] = [:]
+    private static var maxima: [String: Double] = [:]
+
+    /// Track the largest value seen this second (e.g. a stall in ms).
+    static func max(_ name: String, _ value: Double) {
+        guard Log.verbose else { return }
+        lock.withLock { maxima[name] = Swift.max(maxima[name] ?? 0, value) }
+    }
     private static var lastPrint = 0.0
 
     static func count(_ name: String) {
@@ -31,8 +38,10 @@ enum Diag {
         guard Log.verbose, now - lastPrint >= 1 else { return }
         lastPrint = now
         let line = lock.withLock { () -> String in
-            defer { counts.removeAll() }
-            return counts.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ")
+            defer { counts.removeAll(); maxima.removeAll() }
+            let c = counts.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
+            let m = maxima.sorted { $0.key < $1.key }.map { String(format: "%@=%.0fms", $0.key, $0.value) }
+            return (c + m).joined(separator: " ")
         }
         Log.info("per-second: \(line) \(extra())")
     }

@@ -92,6 +92,23 @@ final class AppController: NSObject, NSApplicationDelegate {
         lens?.orderFrontRegardless()
     }
 
+    // MARK: - Overlay recovery
+
+    /// WindowServer stopped showing the overlay's frames (measured after dragging a window in Mission
+    /// Control). Step 1 re-attaches the window; from step 2 on, a brand-new drawing view replaces the
+    /// old one (retried about once a second while it lasts). A fresh view holds no old picture, so even
+    /// before its frames show up there's never a frozen image — just the real screen.
+    private func recoverOverlay(_ level: Int) {
+        guard let overlay = overlay else { return }
+        if level == 1 {
+            overlay.orderOut(nil)
+            overlay.orderFrontRegardless()
+        } else if level == 2 || level % 4 == 0 {
+            _ = overlay.replaceMetalView()
+            Log.debug("overlay: fresh drawing view")
+        }
+    }
+
     // MARK: - Frame loop (a display link of our own, independent of the overlay being on screen)
 
     private var displayLink: CADisplayLink?
@@ -164,6 +181,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         engine.lensView = lens.metalView
         lens.metalView.delegate = engine
         engine.onPrepareOverlay = { [weak overlay] in overlay?.alphaValue = 0; overlay?.orderFrontRegardless() }
+        engine.onOverlayStalled = { [weak self] level in self?.recoverOverlay(level) }
         engine.onPositionLens = { [weak lens] frame in lens?.setFrame(frame, display: false) }
         engine.onPresentation = { [weak self] shown, lens in self?.applyPresentation(shown, lens: lens) }
         self.engine = engine
