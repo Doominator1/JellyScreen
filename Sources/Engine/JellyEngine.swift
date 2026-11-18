@@ -45,8 +45,6 @@ final class JellyEngine: NSObject, MTKViewDelegate {
     /// becomes visible only then, so a stale image from last time can never flash.
     var onFirstDraw: (() -> Void)?
     private var drewFirstFrame = false
-    /// True while Mission Control (or similar system UI) is up: the real cursor must be used.
-    var systemUIActive = false
 
     init?(gpu: GPUContext, display: DisplayInfo, inputs: EngineInputs) {
         guard let sim = JellySimulation(gpu: gpu, aspect: display.aspect),
@@ -123,12 +121,13 @@ final class JellyEngine: NSObject, MTKViewDelegate {
         if mouse > 0 {
             params.mouseVel = pointer.velocity
             params.mouseDrag = Tuning.mouseDrag * mouse
-            params.press = pointer.isDown ? Tuning.pressDent * pointer.pressure * pointer.pressure * mouse : 0
+            params.press = pointer.isDown ? Tuning.pressDent * powf(pointer.pressure / 0.5, Tuning.pressureContrast) * mouse : 0
             for e in pointerEvents {
                 switch e {
                 case .click(let p):
                     impulses.add(ImpulseSpec(pos: pointer.position, radius: Tuning.clickRadius,
-                                             dv: Tuning.clickDV * (0.25 + 1.5 * p * p) * mouse, duration: 0.025), now: now)
+                                             dv: Tuning.clickDV * min(powf(p / 0.5, Tuning.pressureContrast), 5) * mouse,
+                                             duration: 0.025), now: now)
                 case .forceClick:
                     impulses.add(ImpulseSpec(pos: pointer.position, radius: Tuning.forceClickRadius,
                                              dv: Tuning.forceClickDV * mouse, duration: 0.06), now: now)
@@ -213,9 +212,11 @@ final class JellyEngine: NSObject, MTKViewDelegate {
         let active = impulses.active(now: now)
 
         // cursor inside the jelly
-        let wantCursor = settings[Prefs.cursorInJelly] && frame != nil && !systemUIActive && !isWindingDown
+        let wantCursor = settings[Prefs.cursorInJelly] && frame != nil && !isWindingDown
         inputs.cursor.setHidden(wantCursor)
-        let cursorImage = inputs.cursor.isHidden ? inputs.cursor.currentImage(device: gpu.device, now: now) : nil
+        // draw ours only while the real one is actually hidden (never two cursors)
+        let cursorImage = inputs.cursor.isHidden && !inputs.cursor.isRealCursorVisible
+            ? inputs.cursor.currentImage(device: gpu.device, now: now) : nil
 
         // ---- GPU ----
         let statBuffer = stats.next(device: gpu.device)
@@ -259,7 +260,10 @@ final class JellyEngine: NSObject, MTKViewDelegate {
             look.cursorPos = pointer.position - SIMD2(Float(c.hotSpot.x), Float(c.hotSpot.y)) / size
             look.cursorSize = SIMD2(Float(c.size.width), Float(c.size.height)) / size
         }
-        compositor.encode(cmd, rpd, screen: frame?.texture, field: sim.field, cursor: cursorImage?.texture, params: look)
+        look.fuzz = Tuning.freshFuzz * min(settings.strength(Prefs.motionOn, Prefs.motion), 1.5)
+        look.time = Float(now.truncatingRemainder(dividingBy: 1000))
+        compositor.encode(cmd, rpd, screen: frame?.texture, field: sim.field, fresh: motion.fresh,
+                          cursor: cursorImage?.texture, params: look)
         cmd.present(drawable)
         if frame != nil && !drewFirstFrame {
             drewFirstFrame = true

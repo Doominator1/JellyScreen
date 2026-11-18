@@ -60,8 +60,16 @@ struct CompositeParams {
     float  lensRadius;     // the soft lens that always sits under the cursor (height units)
     float2 mouse;          // uv
     float  lensStrength;   // 0 = off
+    float  fuzz;           // shimmer where new content just appeared (0 = off)
+    float  time;           // seconds, for the shimmer's noise
     float  pad;
 };
+
+static float hash12(float2 p) {
+    float3 p3 = fract(float3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
 
 constant float GRID_K       = 5000.0;   // neighbour coupling (wave speed). Stable below ~6000 at 120 Hz.
 constant float VISCOSITY    = 4.0;      // internal friction: neighbours move together, like one body.
@@ -346,6 +354,7 @@ fragment float4 fs(VOut in [[stage_in]],
                    texture2d<float, access::sample> scr    [[texture(0)]],
                    texture2d<float, access::read>   fld    [[texture(1)]],
                    texture2d<float, access::sample> cursor [[texture(2)]],
+                   texture2d<float, access::read>   fresh  [[texture(3)]],
                    constant CompositeParams& cp [[buffer(0)]]) {
     constexpr sampler ss(filter::linear, address::clamp_to_edge);
     float2 uv = in.uv;
@@ -366,6 +375,20 @@ fragment float4 fs(VOut in [[stage_in]],
     float2 dxp = bilerp(fld, uv + float2(px.x, 0)).xy, dxm = bilerp(fld, uv - float2(px.x, 0)).xy;
     float2 dyp = bilerp(fld, uv + float2(0, px.y)).xy, dym = bilerp(fld, uv - float2(0, px.y)).xy;
     float div = (dxp.x - dxm.x) + (dyp.y - dym.y);     // > 0 stretched (thin), < 0 squashed (thick)
+
+    // new content phases in: where something just appeared (a typed letter, a popup), the image
+    // fizzes for a moment — a fine, fast, per-pixel-block jitter with a colour split that fades out
+    // as the content settles. Driven by the habituated "fresh" map, so video and spinners don't fizz.
+    if (cp.fuzz > 0.0) {
+        float f = saturate(bilerp(fresh, uv).x * 30.0) * cp.fuzz;
+        if (f > 0.01) {
+            float2 cell = floor(uv * float2(scr.get_width(), scr.get_height()) / 3.0);
+            float t = floor(cp.time * 40.0);
+            float2 jitter = float2(hash12(cell + t), hash12(cell + t + 17.0)) - 0.5;
+            d += jitter * f * 6.0 / float2(scr.get_width(), scr.get_height()) * 2.0;
+            d += (hash12(cell * 1.7 + t) - 0.5) * f * 0.0015;
+        }
+    }
 
     // refraction through the jelly, with dispersion that grows with the offset
     float ca = cp.fringe;

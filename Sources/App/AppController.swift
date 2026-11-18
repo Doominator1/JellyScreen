@@ -67,33 +67,14 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Mission Control draws its own layer above every window, so while it's open the jelly steps
-    /// aside (hidden, real cursor back) instead of fighting it and duplicating things.
-    private func isMissionControlOpen(_ display: DisplayInfo) -> Bool {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return false }
-        for w in list where (w[kCGWindowOwnerName as String] as? String) == "Dock" {
-            guard let layer = w[kCGWindowLayer as String] as? Int, layer >= 18, layer != 20,
-                  let b = w[kCGWindowBounds as String] as? [String: CGFloat],
-                  let width = b["Width"], let height = b["Height"] else { continue }
-            if width >= display.frame.width * 0.9 && height >= display.frame.height * 0.9 { return true }
-        }
-        return false
-    }
-
-    private var missionControlOpen = false
     private var revealed = false
 
+    /// Show the overlay once a fresh frame is up, and keep it in front. (Cheap on purpose: no window
+    /// list scanning, which stalled Mission Control.)
     private func updateOverlayVisibility() {
         guard let overlay = overlay, let engine = engine, !engine.isWindingDown else { return }
-        let mc = isMissionControlOpen(engine.display)
-        if mc != missionControlOpen {
-            missionControlOpen = mc
-            engine.systemUIActive = mc
-            if mc { cursor.setHidden(false) }
-            Log.debug(mc ? "Mission Control open: stepping aside" : "Mission Control closed")
-        }
-        overlay.alphaValue = (revealed && !mc) ? 1 : 0
-        if !mc { overlay.orderFrontRegardless() }
+        overlay.alphaValue = revealed ? 1 : 0
+        overlay.orderFrontRegardless()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -160,9 +141,9 @@ final class AppController: NSObject, NSApplicationDelegate {
             engine.onFirstDraw = { [weak self] in self?.revealed = true; self?.updateOverlayVisibility() }
             overlay.orderFrontRegardless()
             overlay.metalView.isPaused = false
-            // Keep the jelly above everything, and step aside for Mission Control.
+            // Keep the jelly above everything.
             keepOnTop?.invalidate()
-            keepOnTop = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+            keepOnTop = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
                 self?.updateOverlayVisibility()
             }
             RunLoop.main.add(keepOnTop!, forMode: .common)

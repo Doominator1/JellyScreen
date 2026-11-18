@@ -1,5 +1,6 @@
 import Foundation
 import QuartzCore
+import simd
 
 /// The MacBook's hidden accelerometer + gyroscope, received from JellyScreenSensorHelper.
 /// Socket reads happen on `queue`; everything else may be called from the main thread.
@@ -102,8 +103,15 @@ final class MotionSensor {
                 lastSample = now
                 if !haveGravity { gravity = v; restTilt = SIMD2(v.x, v.y); haveGravity = true }
                 gravity += (v - gravity) * 0.06                       // low-pass at ~100 Hz input
-                restTilt += (SIMD2(gravity.x, gravity.y) - restTilt) * 0.00033   // re-zero over ~30 s
                 linear = linear * 0.6 + (v - gravity) * 0.4
+                // Re-zeroing, like jelly slowly setting: whatever pose the laptop rests in gradually
+                // becomes the new "level". It's continuous, never a snap: while the laptop is held
+                // still the rest pose catches up over a few seconds; while it's moving, only over
+                // ~40 s, so a deliberate tilt keeps sliding the jelly for as long as you hold it moving.
+                let stillness = exp(-(simd_length(linear) / 0.03 + simd_length(gyro) / 6))
+                let perSecond = 1 / Tuning.tiltSettleMoving + stillness * (1 / Tuning.tiltSettleStill)
+                let k = 1 - exp(-perSecond * 0.01)                       // samples arrive at ~100 Hz
+                restTilt += (SIMD2(gravity.x, gravity.y) - restTilt) * k
             case .gyro:
                 lastSample = now
                 gyro = gyro * 0.5 + v * 0.5

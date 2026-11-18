@@ -20,23 +20,28 @@ enum Tuning {
     static let mouseDrag: Float = 4.0
     static let mouseVelocityClamp: Float = 8
     static let mouseVelocityDeadzone: Float = 0.02   // uv/s: a resting hand never drags the jelly
-    static let pressDent: Float = 6.0          // dent while pressed, × pressure²: light barely, hard deep
+    static let pressDent: Float = 2.5          // dent while pressed, × (pressure / ordinary)^2.5
     static let cursorLensRadius: Float = 0.045 // the soft lens that always rides under the cursor
     static let cursorLens: Float = 0.12        // its magnification (× Mouse slider)
-    static let clickDV: Float = 0.16           // × (0.25 + 1.5·pressure²): a light tap vs a hard click
+    static let clickDV: Float = 0.1            // an ordinary click; × (pressure / ordinary)^2.5, so a light
+                                               // tap is ~10× softer and a hard click ~3× stronger
+    static let pressureContrast: Float = 2.5   // the exponent above
+    static let forceTouchLevel: Float = 1.9    // × ordinary click pressure = a Force Touch press
     static let clickRadius: Float = 0.11
-    static let forceClickDV: Float = 0.6
+    static let forceClickDV: Float = 0.5
     static let forceClickRadius: Float = 0.17
 
     // MARK: Typing
     static let keyDV: Float = 0.9              // an ordinary key, nearest row
-    static let keyRowSpacing: Float = 0.045    // how far each keyboard row sits below the screen (uv)
+    static let keyRowSpacing: Float = 0.045    // one keyboard row of distance below the screen, in uv
+    static let keyDistanceFalloff: Float = 0.35  // strength = 1 / (1 + falloff · rows farther than the top row)
     static let keyboardWidth: Float = 0.9      // keyboard width as a fraction of the screen width
 
     // MARK: Screen motion
     static let motionCarry: Float = 9.0        // velocity → moving things drag the jelly along
     static let motionInertia: Float = 1.1      // acceleration → lurch on start, fling on stop
     static let motionFresh: Float = 0.8        // new content (a typed letter) swells in
+    static let freshFuzz: Float = 1.0          // and fizzes briefly where it appeared
     static let habituationRate: Float = 1.0    // 1/s
     static let settleAfterFrames = 3           // no new frame for this many display frames → "held still"
     static let settleForFrames = 60            // keep settling the motion state this long
@@ -47,6 +52,8 @@ enum Tuning {
     static let slosh: Float = 0.02
     static let gyroSwirl: Float = 0.06
     static let uniformForceClamp: Float = 28
+    static let tiltSettleStill: Float = 6      // s: how fast a held-still pose becomes "level"
+    static let tiltSettleMoving: Float = 40    // s: same, while the laptop is moving
 
     // MARK: Look
     static let shine: Float = 0.7              // highlight at slider = 1

@@ -39,6 +39,13 @@ final class CursorLayer {
         if !canHideInBackground { Log.info("Cursor: can't hide the cursor in the background on this system") }
     }
 
+    /// Whether the real cursor is showing right now. System UI such as Mission Control can force it
+    /// back on; while it is, the engine doesn't draw its own, so there is never a second cursor.
+    var isRealCursorVisible: Bool {
+        guard let visible = isVisibleFn else { return !isHidden }
+        return visible() != 0
+    }
+
     /// Hide (or show) the real cursor. Idempotent. While hidden, it re-checks a few times a second:
     /// app switches and cursor changes can make WindowServer show it again behind our back.
     func setHidden(_ hide: Bool) {

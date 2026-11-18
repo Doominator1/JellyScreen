@@ -2,14 +2,12 @@ import Cocoa
 import simd
 
 /// The mouse / trackpad: position, velocity, how hard it's pressed, clicks and Force Touch clicks.
-///
-/// Clicks come from NSEvent global + local monitors (every app, no permission needed). Trackpad
-/// pressure and Force Touch stages are only delivered to the app under the cursor, so they also
-/// come from a listen-only event tap, created as soon as InputPermission is granted.
+/// All permissionless: clicks come from NSEvent global + local monitors, pressure from the raw
+/// trackpad driver (TrackpadPressure). A mouse has no pressure and counts as an ordinary click.
 final class PointerInput {
     enum Event {
-        case click(pressure: Float)     // 0…1 (a mouse reports 1)
-        case forceClick                 // trackpad pressed through to the deep "Force Touch" click
+        case click(pressure: Float)     // 0…1: light tap … hard click
+        case forceClick                 // pressed through to a Force Touch
     }
 
     struct Sample {
@@ -20,17 +18,15 @@ final class PointerInput {
     }
 
     private var monitors: [Any] = []
-    private var pressureTap: CFMachPort?
-    private var lastTapAttempt = 0.0
     private var events: [Event] = []
     private var down = false
-    private var pressure: Float = 0
-    private var stage = 0
+    private var forceFired = false
     private var lastPosition: SIMD2<Float>?
     private var velocity = SIMD2<Float>(0, 0)
+    private let trackpad = TrackpadPressure.start()
 
     func start() {
-        let mask: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseUp, .leftMouseDragged, .pressure]
+        let mask: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseUp]
         if let g = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] e in self?.handle(e) }) {
             monitors.append(g)
         }
@@ -39,35 +35,13 @@ final class PointerInput {
         }
     }
 
-    private func startPressureTap() {
-        guard pressureTap == nil, InputPermission.isGranted else { return }
-        let mask = CGEventMask(1) << 34                     // NSEvent.EventType.pressure
-        let callback: CGEventTapCallBack = { _, type, event, info in
-            guard let info = info else { return Unmanaged.passUnretained(event) }
-            let me = Unmanaged<PointerInput>.fromOpaque(info).takeUnretainedValue()
-            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                if let t = me.pressureTap { CGEvent.tapEnable(tap: t, enable: true) }
-            } else if type.rawValue == 34, let ns = NSEvent(cgEvent: event) {
-                me.handle(ns)
-            }
-            return Unmanaged.passUnretained(event)
-        }
-        guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
-                                        eventsOfInterest: mask, callback: callback,
-                                        userInfo: Unmanaged.passUnretained(self).toOpaque()) else { return }
-        pressureTap = t
-        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0), .commonModes)
-        CGEvent.tapEnable(tap: t, enable: true)
-    }
-
     /// Clicks and Force Touch clicks since the last call. Main thread.
     func drainEvents() -> [Event] {
-        if pressureTap == nil {
-            let now = CACurrentMediaTime()
-            if now - lastTapAttempt > 1 { lastTapAttempt = now; startPressureTap() }
+        if down && (NSEvent.pressedMouseButtons & 1) == 0 { down = false }      // missed release
+        if down, !forceFired, trackpad.level > Tuning.forceTouchLevel {
+            forceFired = true
+            events.append(.forceClick)
         }
-        // safety net: a release we never saw shouldn't leave us "down"
-        if down && (NSEvent.pressedMouseButtons & 1) == 0 { down = false; pressure = 0; stage = 0 }
         defer { events.removeAll() }
         return events
     }
@@ -82,25 +56,25 @@ final class PointerInput {
             if simd_length(velocity) < Tuning.mouseVelocityDeadzone { velocity = .zero }
         }
         lastPosition = p
-        return Sample(position: p, velocity: velocity, isDown: down, pressure: down ? pressure : 0)
+        return Sample(position: p, velocity: velocity, isDown: down, pressure: down ? currentPressure() : 0)
+    }
+
+    /// 0…1, where an ordinary click ≈ 0.5 and a Force Touch reaches 1. A mouse reads 0.5.
+    private func currentPressure() -> Float {
+        let level = trackpad.level
+        return level > 0 ? min(level * 0.5, 1) : 0.5
     }
 
     private func handle(_ e: NSEvent) {
         switch e.type {
         case .leftMouseDown:
             down = true
-            // a Force Touch trackpad has already reported stage-1 pressure; a mouse reports 1
-            pressure = e.pressure > 0 ? max(pressure, e.pressure) : 1
-            events.append(.click(pressure: pressure))
+            forceFired = false
+            let p = currentPressure()
+            trackpad.noteClick()
+            events.append(.click(pressure: p))
         case .leftMouseUp:
-            down = false; pressure = 0; stage = 0
-        case .leftMouseDragged:
-            if stage == 0 && e.pressure > 0 { pressure = e.pressure }
-        case .pressure:
-            // stage 1 = normal click (pressure 0…1 within it), stage 2 = Force Touch click
-            pressure = e.stage >= 2 ? 1 : max(0, min(1, e.pressure))
-            if e.stage >= 2 && stage < 2 { events.append(.forceClick) }
-            stage = e.stage
+            down = false
         default:
             break
         }

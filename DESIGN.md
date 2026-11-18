@@ -10,7 +10,7 @@ click-through overlay that covers everything (menu bar and Dock included).
 |---|---|
 | `Sources/App` | Entry point, `AppController` (wiring only), `Settings`/`Prefs`, `Tuning`, `SystemEvents`, `Log` |
 | `Sources/Engine` | `JellyEngine` (per-frame orchestration), `FrameSource` (capture lifecycle), `MotionAnalyzer`, `JellySimulation`, `Compositor`, `ImpulseQueue`, `GPUContext`, `GPUTypes` |
-| `Sources/Input` | `KeyboardInput` + `KeyboardLayout` + `KeyEffects`, `PointerInput` (pressure, Force Touch), `CursorLayer` |
+| `Sources/Input` | `KeyboardInput` + `KeyboardLayout` + `KeyEffects`, `PointerInput`, `TrackpadPressure` (raw multitouch pressure, Force Touch), `CursorLayer` |
 | `Sources/Sensors` | `MotionSensor` — receives the IMU stream from the helper |
 | `Sources/Feedback` | `TrackpadActuator` + `HapticDirector` |
 | `Sources/UI` | `OverlayWindow`, `SettingsPanel`, `MenuBarIcon` |
@@ -34,7 +34,10 @@ click-through overlay that covers everything (menu bar and Dock included).
    sensor socket reads (`MotionSensor`, its own queue) and command-buffer completion (`GPUStats`).
    Each of those guards its shared state with its own lock.
 6. **No status text in the UI.** Diagnostics go to `Log` (`JELLYSCREEN_DEBUG=1` for verbose).
-7. **Never black out the screen.** The overlay is transparent until a real frame arrives, the
+7. **No permission prompts beyond Screen Recording.** Keys are polled with `CGEventSource.keyState`, clicks come from NSEvent
+   global monitors, and pressure comes from the raw multitouch driver. Event taps are not used, because they need
+   Input Monitoring or Accessibility. Root doesn't bypass these privacy rules, so elevating wouldn't help.
+8. **Never black out the screen.** The overlay is transparent until a real frame arrives, the
    capture only accepts complete frames, and the overlay window is always excluded from capture.
 
 ## Conventions
