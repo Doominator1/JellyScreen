@@ -61,7 +61,8 @@ struct CompositeParams {
 };
 
 constant float GRID_K       = 5000.0;   // neighbour coupling (wave speed). Stable below ~6000 at 120 Hz.
-constant float VISCOSITY    = 18.0;     // internal friction: neighbours move together, like one body
+constant float VISCOSITY    = 4.0;      // internal friction: neighbours move together, like one body.
+                                        // Explicit-step stability (with GRID_K at 120 Hz) needs < ~9.
 constant float MOUSE_RADIUS = 0.10;
 constant float PRESS_RADIUS = 0.07;
 
