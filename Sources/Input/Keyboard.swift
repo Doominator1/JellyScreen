@@ -1,12 +1,13 @@
 import Cocoa
 
 struct KeyPress {
-    let code: Int          // virtual key code, or -1 = "some key" (no Input Monitoring permission)
+    let code: Int          // virtual key code, or -1 = "some key" (no permission yet)
     let isRepeat: Bool
 }
 
-/// Key presses from a listen-only event tap (needs Input Monitoring), plus the ⌃⌥J shortcut.
-/// Without the permission it still notices *that* a key was pressed, via the system's key timer.
+/// Key presses from a listen-only event tap (needs Accessibility or Input Monitoring — see
+/// InputPermission), plus the ⌃⌥J shortcut. Until then it still notices *that* a key was pressed.
+/// The tap is created the moment permission appears; no relaunch needed.
 final class KeyboardInput {
     var onHotkey: (() -> Void)?
     private(set) var isTapActive = false
@@ -17,7 +18,8 @@ final class KeyboardInput {
 
     func start(prompt: Bool = true) {
         guard !isTapActive else { return }
-        if prompt && !CGPreflightListenEventAccess() { _ = CGRequestListenEventAccess() }
+        if prompt { InputPermission.requestIfNeeded() }
+        guard InputPermission.isGranted else { return }
         let mask = CGEventMask(1) << CGEventMask(CGEventType.keyDown.rawValue)
         let callback: CGEventTapCallBack = { _, type, event, info in
             guard let info = info else { return Unmanaged.passUnretained(event) }
@@ -27,11 +29,8 @@ final class KeyboardInput {
         }
         guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
                                         eventsOfInterest: mask, callback: callback,
-                                        userInfo: Unmanaged.passUnretained(self).toOpaque()) else {
-            if prompt { Log.info("Typing: no Input Monitoring permission — key positions and ⌃⌥J need it "
-                     + "(System Settings › Privacy & Security › Input Monitoring › JellyScreen).") }
-            return
-        }
+                                        userInfo: Unmanaged.passUnretained(self).toOpaque()) else { return }
+        Log.info("Typing: key positions on")
         tap = t
         CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0), .commonModes)
         CGEvent.tapEnable(tap: t, enable: true)
@@ -43,7 +42,7 @@ final class KeyboardInput {
         if !isTapActive {
             // permission may be granted while we run: keep trying to create the tap
             let now = CACurrentMediaTime()
-            if now - lastTapAttempt > 2 { lastTapAttempt = now; start(prompt: false) }
+            if now - lastTapAttempt > 1 { lastTapAttempt = now; start(prompt: false) }
             if !isTapActive { pollFallback() }
         }
         defer { pending.removeAll() }

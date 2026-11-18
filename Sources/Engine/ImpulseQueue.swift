@@ -46,7 +46,8 @@ final class ImpulseQueue {
 /// On: a burst at the icon, then rings of pushes sweeping outward across the whole screen.
 /// Off: the reverse, rings sweeping inward from the far corners, ending in a gulp at the icon.
 enum SwitchAnimation {
-    static let offDuration = 0.75
+    static let offDuration = 0.95       // implosion, then a stiff settle back to rest
+    static let settleAt = 0.55          // when the settle phase starts
 
     static func on(into q: ImpulseQueue, now: Double, gain: Float, origin: SIMD2<Float>, aspect: Float) {
         let g = max(gain, 0.5)

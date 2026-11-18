@@ -3,10 +3,9 @@ import simd
 
 /// The mouse / trackpad: position, velocity, how hard it's pressed, clicks and Force Touch clicks.
 ///
-/// Uses NSEvent *global + local* monitors: global monitors see clicks and trackpad pressure in every
-/// app with no permission at all, local monitors cover clicks on JellyScreen's own windows (the
-/// popup). Event taps were not used here because, without Input Monitoring, a tap only receives
-/// events aimed at its own app.
+/// Clicks come from NSEvent global + local monitors (every app, no permission needed). Trackpad
+/// pressure and Force Touch stages are only delivered to the app under the cursor, so they also
+/// come from a listen-only event tap, created as soon as InputPermission is granted.
 final class PointerInput {
     enum Event {
         case click(pressure: Float)     // 0…1 (a mouse reports 1)
@@ -21,6 +20,8 @@ final class PointerInput {
     }
 
     private var monitors: [Any] = []
+    private var pressureTap: CFMachPort?
+    private var lastTapAttempt = 0.0
     private var events: [Event] = []
     private var down = false
     private var pressure: Float = 0
@@ -38,8 +39,33 @@ final class PointerInput {
         }
     }
 
+    private func startPressureTap() {
+        guard pressureTap == nil, InputPermission.isGranted else { return }
+        let mask = CGEventMask(1) << 34                     // NSEvent.EventType.pressure
+        let callback: CGEventTapCallBack = { _, type, event, info in
+            guard let info = info else { return Unmanaged.passUnretained(event) }
+            let me = Unmanaged<PointerInput>.fromOpaque(info).takeUnretainedValue()
+            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                if let t = me.pressureTap { CGEvent.tapEnable(tap: t, enable: true) }
+            } else if type.rawValue == 34, let ns = NSEvent(cgEvent: event) {
+                me.handle(ns)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+        guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
+                                        eventsOfInterest: mask, callback: callback,
+                                        userInfo: Unmanaged.passUnretained(self).toOpaque()) else { return }
+        pressureTap = t
+        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0), .commonModes)
+        CGEvent.tapEnable(tap: t, enable: true)
+    }
+
     /// Clicks and Force Touch clicks since the last call. Main thread.
     func drainEvents() -> [Event] {
+        if pressureTap == nil {
+            let now = CACurrentMediaTime()
+            if now - lastTapAttempt > 1 { lastTapAttempt = now; startPressureTap() }
+        }
         // safety net: a release we never saw shouldn't leave us "down"
         if down && (NSEvent.pressedMouseButtons & 1) == 0 { down = false; pressure = 0; stage = 0 }
         defer { events.removeAll() }

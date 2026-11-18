@@ -53,18 +53,47 @@ final class AppController: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
 
-    /// Implode, fading the overlay out over the second half, then call `done`.
+    /// Implode into the menu-bar icon, settle every pixel back to rest, then a brief fade (by then
+    /// the jelly shows the screen exactly as it is, so the fade is seamless). Then call `done`.
     private func windDown(_ engine: JellyEngine, _ overlay: OverlayWindow, done: @escaping () -> Void) {
         cursor.setHidden(false)
         engine.animationOrigin = iconOrigin(engine)
-        engine.windDown(completion: done)
-        DispatchQueue.main.asyncAfter(deadline: .now() + SwitchAnimation.offDuration * 0.4) {
-            guard engine.isWindingDown else { return }     // switched back on mid-animation
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = SwitchAnimation.offDuration * 0.6
+        engine.windDown { [weak self] in
+            guard let self = self, !(self.settings[Prefs.enabled] && !self.paused) else { done(); return }
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.12
                 overlay.animator().alphaValue = 0
-            }
+            }, completionHandler: done)
         }
+    }
+
+    /// Mission Control draws its own layer above every window, so while it's open the jelly steps
+    /// aside (hidden, real cursor back) instead of fighting it and duplicating things.
+    private func isMissionControlOpen(_ display: DisplayInfo) -> Bool {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return false }
+        for w in list where (w[kCGWindowOwnerName as String] as? String) == "Dock" {
+            guard let layer = w[kCGWindowLayer as String] as? Int, layer >= 18, layer != 20,
+                  let b = w[kCGWindowBounds as String] as? [String: CGFloat],
+                  let width = b["Width"], let height = b["Height"] else { continue }
+            if width >= display.frame.width * 0.9 && height >= display.frame.height * 0.9 { return true }
+        }
+        return false
+    }
+
+    private var missionControlOpen = false
+    private var revealed = false
+
+    private func updateOverlayVisibility() {
+        guard let overlay = overlay, let engine = engine, !engine.isWindingDown else { return }
+        let mc = isMissionControlOpen(engine.display)
+        if mc != missionControlOpen {
+            missionControlOpen = mc
+            engine.systemUIActive = mc
+            if mc { cursor.setHidden(false) }
+            Log.debug(mc ? "Mission Control open: stepping aside" : "Mission Control closed")
+        }
+        overlay.alphaValue = (revealed && !mc) ? 1 : 0
+        if !mc { overlay.orderFrontRegardless() }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -126,20 +155,25 @@ final class AppController: NSObject, NSApplicationDelegate {
             let switchedOn = !wasEnabled
             engine.reset(wobble: switchedOn)
             engine.animationOrigin = iconOrigin(engine)
-            overlay.alphaValue = 1
-            overlay.orderFrontRegardless()            // transparent until the first frame
+            revealed = false
+            overlay.alphaValue = 0                    // shown only once a fresh frame is drawn
+            engine.onFirstDraw = { [weak self] in self?.revealed = true; self?.updateOverlayVisibility() }
+            overlay.orderFrontRegardless()
             overlay.metalView.isPaused = false
-            // Other windows at high levels can come forward later; keep the jelly above all of them.
+            // Keep the jelly above everything, and step aside for Mission Control.
             keepOnTop?.invalidate()
-            keepOnTop = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak overlay] _ in
-                overlay?.orderFrontRegardless()
+            keepOnTop = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+                self?.updateOverlayVisibility()
             }
+            RunLoop.main.add(keepOnTop!, forMode: .common)
             engine.frames.start(display: engine.display) { [weak self] in self?.excludedWindowIDs() ?? [] }
         } else {
             keepOnTop?.invalidate()
             keepOnTop = nil
             let stop = { [weak self] in
                 guard let self = self, !(self.settings[Prefs.enabled] && !self.paused) else { return }
+                overlay.alphaValue = 0
+                self.revealed = false
                 overlay.metalView.isPaused = true
                 overlay.orderOut(nil)
                 engine.frames.stop()

@@ -17,15 +17,15 @@ enum Tuning {
     static func forceGain(_ j: Float) -> Float { 0.45 * powf(4.9, j) }      // 1.0 at j = 0.5
 
     // MARK: Mouse & trackpad
-    static let mouseDrag: Float = 5.6
+    static let mouseDrag: Float = 4.0
     static let mouseVelocityClamp: Float = 8
     static let mouseVelocityDeadzone: Float = 0.02   // uv/s: a resting hand never drags the jelly
-    static let pressDent: Float = 5.0          // dent while pressed, × pressure: press harder, sink deeper
+    static let pressDent: Float = 6.0          // dent while pressed, × pressure²: light barely, hard deep
     static let cursorLensRadius: Float = 0.045 // the soft lens that always rides under the cursor
     static let cursorLens: Float = 0.12        // its magnification (× Mouse slider)
-    static let clickDV: Float = 0.35           // × (0.5 + pressure)
+    static let clickDV: Float = 0.16           // × (0.25 + 1.5·pressure²): a light tap vs a hard click
     static let clickRadius: Float = 0.11
-    static let forceClickDV: Float = 0.45
+    static let forceClickDV: Float = 0.6
     static let forceClickRadius: Float = 0.17
 
     // MARK: Typing

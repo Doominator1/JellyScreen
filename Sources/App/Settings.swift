@@ -22,7 +22,7 @@ enum Prefs {
     static let sensorOn      = Pref("sensorOn", false)    // off: turning it on asks for an admin password
     static let sensor        = Pref("sensor", 1.0)
     static let hapticsOn     = Pref("hapticsOn", false)
-    static let haptics       = Pref("haptics", 0.6)
+    static let haptics       = Pref("haptics", 1.0)
 
     static let shineOn       = Pref("shineOn", true)
     static let shine         = Pref("shine", 0.5)

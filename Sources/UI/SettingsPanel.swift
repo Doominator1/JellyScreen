@@ -125,7 +125,7 @@ final class SettingsPanel: NSPanel, NSWindowDelegate {
         bound(BoundRow(settings, "Screen motion", toggle: Prefs.motionOn, slider: Prefs.motion, range: 0...2))
         bound(BoundRow(settings, "Typing", toggle: Prefs.typingOn, slider: Prefs.typing, range: 0...2))
         bound(BoundRow(settings, "Motion sensor", toggle: Prefs.sensorOn, slider: Prefs.sensor, range: 0...2))
-        bound(BoundRow(settings, "Haptics", toggle: Prefs.hapticsOn, slider: Prefs.haptics, range: 0...1))
+        bound(BoundRow(settings, "Haptics", toggle: Prefs.hapticsOn, slider: Prefs.haptics, range: 0...2))
         separator()
         bound(BoundRow(settings, "Shine", toggle: Prefs.shineOn, slider: Prefs.shine, range: 0...1))
         bound(BoundRow(settings, "Colour fringe", toggle: Prefs.fringeOn, slider: Prefs.fringe, range: 0...1))

@@ -40,6 +40,13 @@ final class JellyEngine: NSObject, MTKViewDelegate {
     var animationOrigin = SIMD2<Float>(0.9, 0.0)
     /// True while the switch-off animation plays (the engine keeps drawing although "enabled" is off).
     private(set) var isWindingDown = false
+    private var windDownStart = 0.0
+    /// Called once per (re)start, right after the first real frame has been drawn — the overlay
+    /// becomes visible only then, so a stale image from last time can never flash.
+    var onFirstDraw: (() -> Void)?
+    private var drewFirstFrame = false
+    /// True while Mission Control (or similar system UI) is up: the real cursor must be used.
+    var systemUIActive = false
 
     init?(gpu: GPUContext, display: DisplayInfo, inputs: EngineInputs) {
         guard let sim = JellySimulation(gpu: gpu, aspect: display.aspect),
@@ -62,6 +69,7 @@ final class JellyEngine: NSObject, MTKViewDelegate {
         impulses.clear()
         stats.reset()
         wobblePending = wobble
+        drewFirstFrame = false
         inputs.cursor.setHidden(false)
     }
 
@@ -69,6 +77,7 @@ final class JellyEngine: NSObject, MTKViewDelegate {
     func windDown(completion: @escaping () -> Void) {
         guard frames.latest != nil else { completion(); return }
         isWindingDown = true
+        windDownStart = CACurrentMediaTime()
         wobblePending = false
         SwitchAnimation.off(into: impulses, now: CACurrentMediaTime(),
                             gain: Tuning.forceGain(Float(settings[Prefs.jellyness])),
@@ -114,12 +123,12 @@ final class JellyEngine: NSObject, MTKViewDelegate {
         if mouse > 0 {
             params.mouseVel = pointer.velocity
             params.mouseDrag = Tuning.mouseDrag * mouse
-            params.press = pointer.isDown ? Tuning.pressDent * pointer.pressure * mouse : 0
+            params.press = pointer.isDown ? Tuning.pressDent * pointer.pressure * pointer.pressure * mouse : 0
             for e in pointerEvents {
                 switch e {
                 case .click(let p):
                     impulses.add(ImpulseSpec(pos: pointer.position, radius: Tuning.clickRadius,
-                                             dv: Tuning.clickDV * (0.5 + p) * mouse, duration: 0.025), now: now)
+                                             dv: Tuning.clickDV * (0.25 + 1.5 * p * p) * mouse, duration: 0.025), now: now)
                 case .forceClick:
                     impulses.add(ImpulseSpec(pos: pointer.position, radius: Tuning.forceClickRadius,
                                              dv: Tuning.forceClickDV * mouse, duration: 0.06), now: now)
@@ -131,7 +140,7 @@ final class JellyEngine: NSObject, MTKViewDelegate {
         }
 
         // typing
-        let typing = settings.strength(Prefs.typingOn, Prefs.typing) * gain
+        let typing = isWindingDown ? 0 : settings.strength(Prefs.typingOn, Prefs.typing) * gain
         for key in inputs.keyboard.drain() { keyEffects.schedule(key, into: impulses, now: now, strength: typing) }
 
         // motion sensor
@@ -149,17 +158,29 @@ final class JellyEngine: NSObject, MTKViewDelegate {
             shake = simd_length(s.linear)
         }
 
+        // switching off: no new input, and after the implosion a stiff, critically damped settle
+        // puts every pixel back exactly where it belongs before the overlay goes away
+        if isWindingDown {
+            params.mouseVel = .zero; params.mouseDrag = 0; params.press = 0
+            params.uniformForce = .zero; params.swirl = 0
+            if now - windDownStart > SwitchAnimation.settleAt {
+                params.kHome = 260
+                params.damp = 2 * sqrt(params.kHome)
+            }
+        }
+
         // screen motion
         let motionGain = settings.strength(Prefs.motionOn, Prefs.motion) * gain
         params.inertGain = Tuning.motionInertia * motionGain
         params.carryGain = Tuning.motionCarry * motionGain
         params.freshGain = Tuning.motionFresh * motionGain
+        if isWindingDown { params.inertGain = 0; params.carryGain = 0; params.freshGain = 0 }
 
         // haptics (from last frame's GPU stats)
         let (speed, accel) = stats.read()
         inputs.haptics.update(HapticDirector.Frame(now: now, jellySpeed: speed, motionAccel: accel,
                                                    clicks: mouse > 0 ? pointerEvents : [], shake: shake),
-                              sensitivity: settings.strength(Prefs.hapticsOn, Prefs.haptics))
+                              sensitivity: settings.strength(Prefs.hapticsOn, Prefs.haptics) * 0.6)
 
         // decide the screen-motion pass: a new image, or a "settle" pass while the screen holds still
         var analyze = false
@@ -192,7 +213,7 @@ final class JellyEngine: NSObject, MTKViewDelegate {
         let active = impulses.active(now: now)
 
         // cursor inside the jelly
-        let wantCursor = settings[Prefs.cursorInJelly] && frame != nil
+        let wantCursor = settings[Prefs.cursorInJelly] && frame != nil && !systemUIActive && !isWindingDown
         inputs.cursor.setHidden(wantCursor)
         let cursorImage = inputs.cursor.isHidden ? inputs.cursor.currentImage(device: gpu.device, now: now) : nil
 
@@ -240,6 +261,11 @@ final class JellyEngine: NSObject, MTKViewDelegate {
         }
         compositor.encode(cmd, rpd, screen: frame?.texture, field: sim.field, cursor: cursorImage?.texture, params: look)
         cmd.present(drawable)
+        if frame != nil && !drewFirstFrame {
+            drewFirstFrame = true
+            let reveal = onFirstDraw
+            cmd.addCompletedHandler { _ in DispatchQueue.main.async { reveal?() } }
+        }
         cmd.commit()
     }
 }
