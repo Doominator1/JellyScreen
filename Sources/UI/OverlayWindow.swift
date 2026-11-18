@@ -10,7 +10,9 @@ final class OverlayWindow: NSWindow {
     init(display: DisplayInfo, device: MTLDevice) {
         metalView = MTKView(frame: NSRect(origin: .zero, size: display.frame.size), device: device)
         super.init(contentRect: display.frame, styleMask: .borderless, backing: .buffered, defer: false)
-        level = .screenSaver
+        // Above everything that can appear on screen (menus, Spotlight, Notification Center,
+        // the Dock, screen savers), so nothing ever pokes out of the jelly.
+        level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.assistiveTechHighWindow)) + 1)
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false

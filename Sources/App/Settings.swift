@@ -21,7 +21,6 @@ enum Prefs {
     static let typing        = Pref("typing", 1.0)
     static let sensorOn      = Pref("sensorOn", false)    // off: turning it on asks for an admin password
     static let sensor        = Pref("sensor", 1.0)
-    static let invertTilt    = Pref("invertTilt", false)
     static let hapticsOn     = Pref("hapticsOn", false)
     static let haptics       = Pref("haptics", 0.6)
 
@@ -33,7 +32,7 @@ enum Prefs {
 
     /// Everything Reset restores. Keep in sync with the list above.
     static let resettable = [enabled.name, jellyness.name, mouseOn.name, mouse.name, motionOn.name, motion.name,
-                             typingOn.name, typing.name, sensorOn.name, sensor.name, invertTilt.name,
+                             typingOn.name, typing.name, sensorOn.name, sensor.name,
                              hapticsOn.name, haptics.name, shineOn.name, shine.name, fringeOn.name, fringe.name,
                              cursorInJelly.name]
 

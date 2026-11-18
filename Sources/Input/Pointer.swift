@@ -66,6 +66,7 @@ final class PointerInput {
             let m = simd_length(raw)
             if m > Tuning.mouseVelocityClamp { raw *= Tuning.mouseVelocityClamp / m }   // e.g. jumping displays
             velocity += (raw - velocity) * 0.35
+            if simd_length(velocity) < Tuning.mouseVelocityDeadzone { velocity = .zero }
         }
         lastPosition = p
         return Sample(position: p, velocity: velocity, isDown: down, pressure: down ? pressure : 0)

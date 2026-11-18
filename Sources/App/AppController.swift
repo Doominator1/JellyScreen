@@ -16,7 +16,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var system: SystemEvents!
     private var paused = false
     private var wasEnabled = false
-    private var panelShownOnce = false
+    private var keepOnTop: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         GPUTypes.verifyLayouts()
@@ -32,14 +32,6 @@ final class AppController: NSObject, NSApplicationDelegate {
         icon = MenuBarIcon { [weak self] in self?.togglePanel() }
         panel = SettingsPanel(settings: settings)
         panel.onQuit = { NSApp.terminate(nil) }
-        panel.onVisibilityChange = { [weak self] visible in
-            guard let self = self else { return }
-            self.cursor.suppressed = visible
-            if visible && !self.panelShownOnce {      // make sure the capture excludes the panel too
-                self.panelShownOnce = true
-                self.engine?.frames.refreshExclusions()
-            }
-        }
         settings.onChange = { [weak self] name in self?.settingChanged(name) }
         system = SystemEvents(onPause: { [weak self] in self?.setPaused(true) },
                               onResume: { [weak self] in self?.setPaused(false) },
@@ -114,8 +106,15 @@ final class AppController: NSObject, NSApplicationDelegate {
             engine.reset(wobble: switchedOn)
             overlay.orderFrontRegardless()            // transparent until the first frame
             overlay.metalView.isPaused = false
+            // Other windows at high levels can come forward later; keep the jelly above all of them.
+            keepOnTop?.invalidate()
+            keepOnTop = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak overlay] _ in
+                overlay?.orderFrontRegardless()
+            }
             engine.frames.start(display: engine.display) { [weak self] in self?.excludedWindowIDs() ?? [] }
         } else {
+            keepOnTop?.invalidate()
+            keepOnTop = nil
             overlay.metalView.isPaused = true
             overlay.orderOut(nil)
             engine.frames.stop()
@@ -125,9 +124,10 @@ final class AppController: NSObject, NSApplicationDelegate {
         wasEnabled = on
     }
 
-    /// Windows hidden from the capture: the overlay first (required), then the panel.
+    /// Windows hidden from the capture: only the overlay itself. Everything else — the menu bar,
+    /// our icon, the settings popup — is captured and jellied.
     private func excludedWindowIDs() -> [CGWindowID] {
-        [overlay, panel].compactMap { $0 }.map { CGWindowID($0.windowNumber) }
+        overlay.map { [CGWindowID($0.windowNumber)] } ?? []
     }
 
     private func fail(_ message: String) {

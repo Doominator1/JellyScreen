@@ -1,8 +1,9 @@
 import Cocoa
 
 /// The menu-bar popup. Built from a declarative list of rows bound straight to `Prefs`, so adding
-/// a setting is one line. It becomes key when it opens (like a normal menu-bar popup), closes on
-/// Esc or when you click elsewhere, and never shows keyboard focus rings.
+/// a setting is one line. It sits UNDER the jelly overlay, so it's captured and wobbles with
+/// everything else; clicks pass through the overlay to it. It takes focus when it opens, closes
+/// on Esc or any click outside it, and never shows keyboard focus rings.
 final class SettingsPanel: NSPanel, NSWindowDelegate {
     var onVisibilityChange: ((Bool) -> Void)?
     var onQuit: (() -> Void)?
@@ -11,13 +12,14 @@ final class SettingsPanel: NSPanel, NSWindowDelegate {
     private var rows: [BoundRow] = []
     private var previousApp: NSRunningApplication?
     private var lastClosed = 0.0
+    private var outsideClickMonitor: Any?
     private static let width: CGFloat = 300
 
     init(settings: Settings) {
         self.settings = settings
         super.init(contentRect: NSRect(x: 0, y: 0, width: Self.width, height: 100),
                    styleMask: [.borderless], backing: .buffered, defer: false)
-        level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)   // above the jelly overlay
+        level = .popUpMenu                       // below the overlay: the popup is in the jelly too
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
@@ -39,7 +41,10 @@ final class SettingsPanel: NSPanel, NSWindowDelegate {
         else if CACurrentMediaTime() - lastClosed > 0.3 { present(anchor: anchor) }   // ignore the click that just closed it
     }
 
+    private var anchor: NSRect?
+
     func present(anchor: NSRect?) {
+        self.anchor = anchor
         sync()
         let size = frame.size
         let screen = NSScreen.screens.first?.frame ?? .zero
@@ -54,14 +59,28 @@ final class SettingsPanel: NSPanel, NSWindowDelegate {
         setFrameOrigin(origin)
         let front = NSWorkspace.shared.frontmostApplication
         previousApp = front?.processIdentifier == getpid() ? nil : front
-        NSApp.activate()
+        NSApp.activate(ignoringOtherApps: true)
         makeKeyAndOrderFront(nil)
         makeFirstResponder(nil)
+        // Activation from a status-item click can land a beat late; make sure we end up key.
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.isVisible else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            self.makeKeyAndOrderFront(nil)
+        }
+        // Clicks in other apps (or the desktop) close it, like any menu-bar popup.
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
+            guard let self = self else { return }
+            let p = NSEvent.mouseLocation
+            if self.frame.contains(p) || (self.anchor?.contains(p) ?? false) { return }
+            self.dismiss(restoreFocus: false)
+        }
         onVisibilityChange?(true)
     }
 
     func dismiss(restoreFocus: Bool) {
         guard isVisible else { return }
+        if let m = outsideClickMonitor { NSEvent.removeMonitor(m); outsideClickMonitor = nil }
         orderOut(nil)
         lastClosed = CACurrentMediaTime()
         if restoreFocus { previousApp?.activate(options: []) }
@@ -106,7 +125,6 @@ final class SettingsPanel: NSPanel, NSWindowDelegate {
         bound(BoundRow(settings, "Screen motion", toggle: Prefs.motionOn, slider: Prefs.motion, range: 0...2))
         bound(BoundRow(settings, "Typing", toggle: Prefs.typingOn, slider: Prefs.typing, range: 0...2))
         bound(BoundRow(settings, "Motion sensor", toggle: Prefs.sensorOn, slider: Prefs.sensor, range: 0...2))
-        bound(BoundRow(settings, "Invert tilt", toggle: Prefs.invertTilt, indent: true))
         bound(BoundRow(settings, "Haptics", toggle: Prefs.hapticsOn, slider: Prefs.haptics, range: 0...1))
         separator()
         bound(BoundRow(settings, "Shine", toggle: Prefs.shineOn, slider: Prefs.shine, range: 0...1))

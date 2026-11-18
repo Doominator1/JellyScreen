@@ -42,19 +42,28 @@ final class ImpulseQueue {
     }
 }
 
-/// The little wobble the whole screen does when JellyScreen switches on: a bulge from the
-/// centre, a squash, then a side-to-side jiggle.
+/// The switch-on "big bang": the whole screen erupts at once, a field of bursts everywhere with
+/// random sizes and directions, then a second, softer aftershock, so it settles everywhere at once
+/// rather than spreading out from one point.
 enum SwitchOnWobble {
     static func schedule(into q: ImpulseQueue, now: Double, gain: Float) {
         let g = max(gain, 0.5)
-        q.add(ImpulseSpec(pos: [0.5, 0.5], radius: 0.32, dv: 0.9 * g, duration: 0.09), now: now)
-        q.add(ImpulseSpec(pos: [0.5, -0.05], radius: 0.42, dv: 0.55 * g, dir: [0, 1], radial: 0.2, duration: 0.08),
-              now: now, delay: 0.11)
-        q.add(ImpulseSpec(pos: [0.5, 1.05], radius: 0.42, dv: 0.55 * g, dir: [0, -1], radial: 0.2, duration: 0.08),
-              now: now, delay: 0.11)
-        q.add(ImpulseSpec(pos: [0.5, 0.5], radius: 0.5, dv: 0.35 * g, dir: [1, 0], radial: 0, duration: 0.06),
-              now: now, delay: 0.24)
-        q.add(ImpulseSpec(pos: [0.5, 0.5], radius: 0.5, dv: 0.3 * g, dir: [-1, 0], radial: 0, duration: 0.06),
-              now: now, delay: 0.36)
+        var rng = SystemRandomNumberGenerator()
+        func r(_ a: Float, _ b: Float) -> Float { Float.random(in: a...b, using: &rng) }
+        let cols = 6, rows = 4
+        for i in 0..<cols {
+            for j in 0..<rows {
+                let pos = SIMD2<Float>((Float(i) + r(0.15, 0.85)) / Float(cols), (Float(j) + r(0.15, 0.85)) / Float(rows))
+                let angle = r(0, 2 * .pi)
+                q.add(ImpulseSpec(pos: pos, radius: r(0.07, 0.14), dv: r(0.45, 0.85) * g,
+                                  dir: SIMD2(cos(angle), sin(angle)) * r(0, 0.6), radial: r(-0.4, 1),
+                                  duration: Double(r(0.05, 0.09))),
+                      now: now, delay: Double(r(0, 0.03)))
+            }
+        }
+        for _ in 0..<8 {
+            q.add(ImpulseSpec(pos: [r(0.05, 0.95), r(0.05, 0.95)], radius: r(0.12, 0.22), dv: r(0.25, 0.4) * g,
+                              radial: r(-1, 1), duration: 0.08), now: now, delay: Double(r(0.14, 0.22)))
+        }
     }
 }

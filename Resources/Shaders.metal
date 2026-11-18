@@ -27,9 +27,9 @@ struct SimParams {
     float  mouseDrag;
     float  press;          // trackpad press dent strength (0 when not pressed)
     float  swirl;          // gyro yaw rate
-    float  inertGain;      // screen motion: acceleration → jelly inertia
-    float  lagGain;        // screen motion: velocity → jelly trails behind
-    float  swellGain;      // screen motion: fresh content → bulge
+    float  inertGain;      // screen motion: acceleration → inertia (lurch on start, fling on stop)
+    float  carryGain;      // screen motion: moving things drag the jelly with them
+    float  pad0;
     float  dt;             // physics substep (s)
     int    impulseCount;
 };
@@ -61,6 +61,7 @@ struct CompositeParams {
 };
 
 constant float GRID_K       = 5000.0;   // neighbour coupling (wave speed). Stable below ~6000 at 120 Hz.
+constant float VISCOSITY    = 18.0;     // internal friction: neighbours move together, like one body
 constant float MOUSE_RADIUS = 0.10;
 constant float PRESS_RADIUS = 0.07;
 
@@ -146,9 +147,9 @@ kernel void flowK(texture2d<float, access::read>  cur  [[texture(0)]],
     float res2 = f.x * f.x * sxx + 2.0 * f.x * f.y * sxy + f.y * f.y * syy
                + 2.0 * f.x * sxt + 2.0 * f.y * syt + stt;
     float explained = saturate(1.0 - sqrt(max(res2, 0.0) / (stt + 1e-6)));
-    float conf   = saturate((sxx + syy) * 4.0);              // texture to track
-    float active = saturate((meanChange - 0.004) * 60.0);    // something changed
-    float trust  = conf * active * smoothstep(0.3, 0.75, explained);
+    float conf   = saturate((sxx + syy) * 12.0);             // texture to track
+    float active = saturate((meanChange - 0.002) * 80.0);    // something changed
+    float trust  = conf * active * smoothstep(0.1, 0.45, explained);
     float novel  = meanChange * (1.0 - explained * conf) * active;
     out.write(float4(f * trust, conf, novel), gid);
 }
@@ -205,16 +206,15 @@ kernel void motionK(texture2d<float, access::read>  flow     [[texture(0)]],
 
 // Wide gaussian spread → smooth, body-sized forces instead of fine ripples. Busy regions are
 // gated down so video and animations don't keep the jelly sloshing.
-// forces: xy = acceleration, zw = velocity.  swell: x = fresh-content level.
+// forces: xy = acceleration, zw = velocity.
 kernel void spreadK(texture2d<float, access::read>  state  [[texture(0)]],
                     texture2d<float, access::read>  habit  [[texture(1)]],
                     texture2d<float, access::write> forces [[texture(2)]],
-                    texture2d<float, access::write> swell  [[texture(3)]],
                     uint2 gid [[thread_position_in_grid]]) {
     int w = int(state.get_width()), h = int(state.get_height());
     if (int(gid.x) >= w || int(gid.y) >= h) return;
     float4 acc = float4(0);
-    float fresh = 0, wsum = 0;
+    float wsum = 0;
     for (int dy = -4; dy <= 4; dy++) {
         for (int dx = -4; dx <= 4; dx++) {
             uint2 q = uint2(clamp(int2(gid) + int2(dx, dy), int2(0), int2(w - 1, h - 1)));
@@ -222,12 +222,10 @@ kernel void spreadK(texture2d<float, access::read>  state  [[texture(0)]],
             float4 s = state.read(q), hb = habit.read(q);
             float gate = 1.0 / (1.0 + pow(hb.z * 0.15, 2.0));
             acc += float4(s.zw, s.xy) * gate * wt;
-            fresh += hb.x * wt;
             wsum += wt;
         }
     }
     forces.write(acc / wsum, gid);
-    swell.write(float4(fresh / wsum, 0, 0, 0), gid);
 }
 
 // MARK: - Physics
@@ -235,7 +233,6 @@ kernel void spreadK(texture2d<float, access::read>  state  [[texture(0)]],
 kernel void stepK(texture2d<float, access::read>  src    [[texture(0)]],
                   texture2d<float, access::write> dst    [[texture(1)]],
                   texture2d<float, access::read>  forces [[texture(2)]],
-                  texture2d<float, access::read>  swell  [[texture(3)]],
                   constant SimParams& p [[buffer(0)]],
                   constant Impulse* imps [[buffer(1)]],
                   uint2 gid [[thread_position_in_grid]]) {
@@ -247,12 +244,14 @@ kernel void stepK(texture2d<float, access::read>  src    [[texture(0)]],
     }
     float4 c = src.read(gid);
     float2 d = c.xy, v = c.zw;
-    float2 lap = src.read(gid + uint2(1, 0)).xy + src.read(gid - uint2(1, 0)).xy
-               + src.read(gid + uint2(0, 1)).xy + src.read(gid - uint2(0, 1)).xy - 4.0 * d;
+    float4 nsum = src.read(gid + uint2(1, 0)) + src.read(gid - uint2(1, 0))
+                + src.read(gid + uint2(0, 1)) + src.read(gid - uint2(0, 1));
+    float2 lap  = nsum.xy - 4.0 * d;
+    float2 vlap = nsum.zw - 4.0 * v;
 
     float2 uv = (float2(gid) + 0.5) / float2(w, h);
     float2 asp = float2(p.aspect, 1.0);
-    float2 force = GRID_K * lap - p.kHome * d - p.damp * v;
+    float2 force = GRID_K * lap + VISCOSITY * vlap - p.kHome * d - p.damp * v;
 
     // mouse: drags the jelly along; a trackpad press dents it toward the finger
     float2 dm = uv - p.mouse;
@@ -275,19 +274,21 @@ kernel void stepK(texture2d<float, access::read>  src    [[texture(0)]],
         force += g * imps[i].strength * (outward * imps[i].radial + imps[i].dir);
     }
 
-    // screen motion: inertia (pushed back when things start, thrown forward when they stop),
-    // trailing behind moving things, and fresh content swelling outward
+    // screen motion, driven only by measured movement: moving things drag the jelly along with
+    // them (like a finger through jelly); a sudden start lurches it back, a sudden stop flings it
+    // on past the stopping point, and the springs then wobble it home
     float4 m = bilerp(forces, uv);
-    force += -m.xy * p.inertGain - m.zw * p.lagGain;
-    float2 cs = 1.0 / float2(swell.get_width(), swell.get_height());
-    float gx = bilerp(swell, uv + float2(cs.x, 0)).x - bilerp(swell, uv - float2(cs.x, 0)).x;
-    float gy = bilerp(swell, uv + float2(0, cs.y)).x - bilerp(swell, uv - float2(0, cs.y)).x;
-    force += -float2(gx, gy) * p.swellGain;
+    force += m.zw * p.carryGain - m.xy * p.inertGain;
 
     v += force * p.dt;
     d += v * p.dt;
+    // soft limit: big hits squash progressively instead of hitting a wall (which creased the jelly)
     float dl = length(d);
-    if (dl > p.maxD) { d *= p.maxD / dl; v *= 0.5; }
+    if (dl > 0.5 * p.maxD) {
+        float soft = 0.5 * p.maxD + 0.5 * p.maxD * tanh((dl - 0.5 * p.maxD) / (0.5 * p.maxD));
+        d *= soft / dl;
+        v *= mix(1.0, 0.92, saturate((dl - soft) / p.maxD));
+    }
     dst.write(float4(d, v), gid);
 }
 
@@ -327,7 +328,7 @@ fragment float4 fs(VOut in [[stage_in]],
     constexpr sampler ss(filter::linear, address::clamp_to_edge);
     float2 uv = in.uv;
 
-    float2 px  = 1.0 / float2(fld.get_width(), fld.get_height());
+    float2 px  = 2.5 / float2(fld.get_width(), fld.get_height());   // wide footprint: smooth shading
     float2 d   = bilerp(fld, uv).xy;
     float2 dxp = bilerp(fld, uv + float2(px.x, 0)).xy, dxm = bilerp(fld, uv - float2(px.x, 0)).xy;
     float2 dyp = bilerp(fld, uv + float2(0, px.y)).xy, dym = bilerp(fld, uv - float2(0, px.y)).xy;
@@ -350,7 +351,7 @@ fragment float4 fs(VOut in [[stage_in]],
     }
 
     // thickness shading: squashed regions darken a touch, stretched regions brighten
-    col *= 1.0 + clamp(div * 5.0, -0.22, 0.22);
+    col *= 1.0 + 0.18 * tanh(div * 2.0);
 
     // the refraction offset is proportional to the surface slope, so it doubles as the normal;
     // resting (flat) jelly has no highlight at all

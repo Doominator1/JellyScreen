@@ -101,7 +101,7 @@ final class JellyEngine: NSObject, MTKViewDelegate {
                 switch e {
                 case .click(let p):
                     impulses.add(ImpulseSpec(pos: pointer.position, radius: Tuning.clickRadius,
-                                             dv: Tuning.clickDV * (0.5 + p) * mouse, duration: 0.04), now: now)
+                                             dv: Tuning.clickDV * (0.5 + p) * mouse, duration: 0.025), now: now)
                 case .forceClick:
                     impulses.add(ImpulseSpec(pos: pointer.position, radius: Tuning.forceClickRadius,
                                              dv: Tuning.forceClickDV * mouse, duration: 0.06), now: now)
@@ -120,23 +120,21 @@ final class JellyEngine: NSObject, MTKViewDelegate {
         var shake: Float = 0
         let sensor = settings.strength(Prefs.sensorOn, Prefs.sensor) * gain
         if sensor > 0, let s = inputs.sensor.snapshot() {
-            let sign: Float = settings[Prefs.invertTilt] ? -1 : 1
             var u = SIMD2<Float>(s.tilt.x, -s.tilt.y) * Tuning.tilt              // slides downhill
             u += SIMD2<Float>(-s.linear.x, s.linear.y) * Tuning.shake          // lags behind a shake
             u += SIMD2<Float>(s.gyro.y, -s.gyro.x) * Tuning.slosh              // roll / pitch rate
-            u *= sign * sensor
+            u *= sensor
             let m = simd_length(u)
             if m > Tuning.uniformForceClamp { u *= Tuning.uniformForceClamp / m }
             params.uniformForce = u
-            params.swirl = s.gyro.z * sign * Tuning.gyroSwirl * sensor
+            params.swirl = s.gyro.z * Tuning.gyroSwirl * sensor
             shake = simd_length(s.linear)
         }
 
         // screen motion
         let motionGain = settings.strength(Prefs.motionOn, Prefs.motion) * gain
         params.inertGain = Tuning.motionInertia * motionGain
-        params.lagGain = Tuning.motionLag * motionGain
-        params.swellGain = Tuning.motionSwell * motionGain
+        params.carryGain = Tuning.motionCarry * motionGain
 
         // haptics (from last frame's GPU stats)
         let (speed, accel) = stats.read()

@@ -15,8 +15,8 @@ struct SimParams {
     var press: Float = 0
     var swirl: Float = 0
     var inertGain: Float = 0
-    var lagGain: Float = 0
-    var swellGain: Float = 0
+    var carryGain: Float = 0
+    var pad0: Float = 0
     var dt: Float = 1.0 / 120.0
     var impulseCount: Int32 = 0
 }

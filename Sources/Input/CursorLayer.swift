@@ -14,10 +14,10 @@ final class CursorLayer {
         let size: CGSize              // points
     }
 
-    /// True while the settings panel is open: the real cursor must stay usable over it.
-    var suppressed = false { didSet { if suppressed { setHidden(false) } } }
     private(set) var isHidden = false
     private let canHideInBackground: Bool
+    private var isVisibleFn: (@convention(c) () -> Int32)?
+    private var lastCheck = 0.0
     private var image: Image?
     private var imageKey: Int?
     private var lastPoll = 0.0
@@ -31,15 +31,25 @@ final class CursorLayer {
             canHideInBackground = false
             return
         }
+        if let v = dlsym(rtldDefault, "CGCursorIsVisible") { isVisibleFn = unsafeBitCast(v, to: (@convention(c) () -> Int32).self) }
         let conn = unsafeBitCast(c, to: ConnFn.self)()
         let r = unsafeBitCast(s, to: SetPropFn.self)(conn, conn, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
         canHideInBackground = r == 0
         if !canHideInBackground { Log.info("Cursor: can't hide the cursor in the background on this system") }
     }
 
-    /// Hide (or show) the real cursor. Idempotent; respects `suppressed`.
+    /// Hide (or show) the real cursor. Idempotent. While hidden, it re-checks a few times a second:
+    /// app switches and cursor changes can make WindowServer show it again behind our back.
     func setHidden(_ hide: Bool) {
-        let target = hide && !suppressed && canHideInBackground
+        let target = hide && canHideInBackground
+        if target && isHidden {
+            let now = CACurrentMediaTime()
+            if now - lastCheck > 0.05, let visible = isVisibleFn {
+                lastCheck = now
+                if visible() != 0 { CGDisplayHideCursor(CGMainDisplayID()) }
+            }
+            return
+        }
         guard target != isHidden else { return }
         if target { CGDisplayHideCursor(CGMainDisplayID()) } else { CGDisplayShowCursor(CGMainDisplayID()) }
         isHidden = target

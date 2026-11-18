@@ -13,11 +13,11 @@ final class KeyboardInput {
     private var tap: CFMachPort?
     private var pending: [KeyPress] = []
     private var lastSinceKey = Double.infinity
-    private var fallbackCountdown = 0
+    private var lastTapAttempt = 0.0
 
-    func start() {
+    func start(prompt: Bool = true) {
         guard !isTapActive else { return }
-        if !CGPreflightListenEventAccess() { _ = CGRequestListenEventAccess() }
+        if prompt && !CGPreflightListenEventAccess() { _ = CGRequestListenEventAccess() }
         let mask = CGEventMask(1) << CGEventMask(CGEventType.keyDown.rawValue)
         let callback: CGEventTapCallBack = { _, type, event, info in
             guard let info = info else { return Unmanaged.passUnretained(event) }
@@ -28,8 +28,8 @@ final class KeyboardInput {
         guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
                                         eventsOfInterest: mask, callback: callback,
                                         userInfo: Unmanaged.passUnretained(self).toOpaque()) else {
-            Log.info("Typing: no Input Monitoring permission — key positions and ⌃⌥J need it "
-                     + "(System Settings › Privacy & Security › Input Monitoring › JellyScreen).")
+            if prompt { Log.info("Typing: no Input Monitoring permission — key positions and ⌃⌥J need it "
+                     + "(System Settings › Privacy & Security › Input Monitoring › JellyScreen).") }
             return
         }
         tap = t
@@ -40,7 +40,12 @@ final class KeyboardInput {
 
     /// Presses since the last call. Main thread.
     func drain() -> [KeyPress] {
-        if !isTapActive { pollFallback() }
+        if !isTapActive {
+            // permission may be granted while we run: keep trying to create the tap
+            let now = CACurrentMediaTime()
+            if now - lastTapAttempt > 2 { lastTapAttempt = now; start(prompt: false) }
+            if !isTapActive { pollFallback() }
+        }
         defer { pending.removeAll() }
         return pending
     }
@@ -64,12 +69,8 @@ final class KeyboardInput {
 
     private func pollFallback() {
         let since = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
-        if since < lastSinceKey - 0.0005 { fallbackCountdown = 2 }
+        if since < lastSinceKey - 0.0005 { pending.append(KeyPress(code: -1, isRepeat: false)) }
         lastSinceKey = since
-        if fallbackCountdown > 0 {
-            fallbackCountdown -= 1
-            if fallbackCountdown == 0 { pending.append(KeyPress(code: -1, isRepeat: false)) }
-        }
     }
 }
 
@@ -103,20 +104,15 @@ enum KeyboardLayout {
 /// under its spot on the screen, and further below the bottom edge the further its row is from
 /// the screen (so far rows land softer, wider and a touch later).
 final class KeyEffects {
-    private var lastPress = 0.0
-    private var interval = 0.3
-
     func schedule(_ key: KeyPress, into q: ImpulseQueue, now: Double, strength: Float) {
         guard strength > 0 else { return }
         let k = KeyboardLayout.keys[key.code] ?? KeyboardLayout.fallback
         let x = 0.5 + (k.x / 15 - 0.5) * Tuning.keyboardWidth
         let y = 1.02 + Tuning.keyRowSpacing * k.row
 
-        // fast typing: each key a little softer so a burst doesn't saturate the jelly
-        interval = interval * 0.7 + min(now - lastPress, 1.0) * 0.3
-        lastPress = now
-        var g = strength * Float(min(max(interval / 0.18, 0.45), 1.0))
-        if key.isRepeat { g *= 0.45 }
+        // every press lands at full strength: it's soft body, overlapping hits just add up
+        var g = strength
+        if key.isRepeat { g *= 0.8 }
         let delay = Double(k.row) * 0.012
         let dv = Tuning.keyDV * g
 

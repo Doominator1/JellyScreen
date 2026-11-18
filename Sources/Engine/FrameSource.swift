@@ -93,14 +93,6 @@ final class FrameSource: NSObject, SCStreamOutput, SCStreamDelegate {
         teardownStream()
     }
 
-    /// Re-apply the exclusion list (e.g. once the settings panel has been shown).
-    func refreshExclusions() {
-        guard let s = lock.withLock({ stream }) else { return }
-        Task {
-            if let filter = try? await makeFilter(attempts: 1) { try? await s.updateContentFilter(filter) }
-        }
-    }
-
     // MARK: - Lifecycle
 
     private func isCurrent(_ gen: Int) -> Bool { lock.withLock { wanted && generation == gen } }
