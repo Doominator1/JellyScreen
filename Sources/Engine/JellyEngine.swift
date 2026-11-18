@@ -405,10 +405,13 @@ final class JellyEngine: NSObject, MTKViewDelegate {
         if !passthrough {
             // full overlay
             if leaving { onPrepareOverlay?(); lastOverlayOnScreen = now }   // back on screen (still invisible)
-            // Never block waiting for a drawable: if two frames are still on their way to the screen,
-            // skip this tick's picture (the next one carries the latest state anyway).
+            // Never block waiting for a drawable: only when ALL of the layer's drawables are still on
+            // their way to the screen would the next request block, so only then skip this tick's
+            // picture. (Two in flight is normal: the screen confirms a frame ~2 frames after it's drawn —
+            // skipping at two was throwing away 8–17 frames a second.)
             lastOverlayDraw = now                          // wanted a picture (drawn or skipped)
-            if unpresentedOverlayFrames >= 2 && drewFirstFrame && !leaving {
+            let drawables = (view.layer as? CAMetalLayer)?.maximumDrawableCount ?? 3
+            if unpresentedOverlayFrames >= drawables && drewFirstFrame && !leaving {
                 Diag.count("render.skipBusy")
             } else {
                 pendingJob = RenderJob(view: view, frame: frame, cursor: cursorImage?.texture, look: look)
