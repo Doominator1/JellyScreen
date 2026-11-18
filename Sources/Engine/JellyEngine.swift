@@ -1,0 +1,254 @@
+import Cocoa
+import Metal
+import MetalKit
+
+/// Everything the engine reads input from.
+struct EngineInputs {
+    let keyboard: KeyboardInput
+    let pointer: PointerInput
+    let sensor: MotionSensor
+    let haptics: HapticDirector
+    let cursor: CursorLayer
+}
+
+/// Runs one display frame: gather inputs → screen-motion analysis → physics → draw.
+/// Inputs only ever become SimParams fields or Impulses (DESIGN.md rule 4). Main thread.
+final class JellyEngine: NSObject, MTKViewDelegate {
+    let display: DisplayInfo
+    let frames: FrameSource
+
+    private let gpu: GPUContext
+    private let sim: JellySimulation
+    private let motion: MotionAnalyzer
+    private let compositor: Compositor
+    private let sumPSO: MTLComputePipelineState
+    private let inputs: EngineInputs
+    private let settings = Settings.shared
+    private let impulses = ImpulseQueue()
+    private let keyEffects = KeyEffects()
+    private let stats = GPUStats()
+    private let inflight = DispatchSemaphore(value: 3)
+
+    private var needsClear = true
+    private var lastTime = CACurrentMediaTime()
+    private var physicsTime = 0.0
+    private var lastFrameID = -1
+    private var lastAnalyzed = 0.0
+    private var framesSinceNew = 0
+    private var wobblePending = false
+
+    init?(gpu: GPUContext, display: DisplayInfo, inputs: EngineInputs) {
+        guard let sim = JellySimulation(gpu: gpu, aspect: display.aspect),
+              let motion = MotionAnalyzer(gpu: gpu, aspect: display.aspect),
+              let compositor = Compositor(gpu: gpu, pixelFormat: .bgra8Unorm),
+              let sum = gpu.compute("sumK") else { return nil }
+        self.gpu = gpu; self.display = display; self.inputs = inputs
+        self.sim = sim; self.motion = motion; self.compositor = compositor; self.sumPSO = sum
+        frames = FrameSource(device: gpu.device)
+        super.init()
+    }
+
+    /// Fresh state (after switching on, waking, or a display change). `wobble` plays the
+    /// switch-on wobble as soon as the first frame is on screen.
+    func reset(wobble: Bool) {
+        needsClear = true
+        lastFrameID = -1
+        framesSinceNew = 0
+        lastAnalyzed = 0
+        impulses.clear()
+        stats.reset()
+        wobblePending = wobble
+        inputs.cursor.setHidden(false)
+    }
+
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+
+    func draw(in view: MTKView) {
+        guard settings[Prefs.enabled] else { return }
+        guard inflight.wait(timeout: .now()) == .success else { return }
+        guard let cmd = gpu.queue.makeCommandBuffer(), let rpd = view.currentRenderPassDescriptor,
+              let drawable = view.currentDrawable else { inflight.signal(); return }
+
+        let now = CACurrentMediaTime()
+        let frameDt = min(max(now - lastTime, 1.0 / 240), 0.1)
+        lastTime = now
+        let frame = frames.latest
+        let j = Float(settings[Prefs.jellyness])
+        let gain = Tuning.forceGain(j)
+
+        if wobblePending, frame != nil {
+            wobblePending = false
+            SwitchOnWobble.schedule(into: impulses, now: now, gain: gain)
+        }
+
+        var params = SimParams()
+        params.aspect = display.aspect
+        params.kHome = Tuning.homeStiffness(j)
+        params.damp = Tuning.damping(j)
+        params.maxD = Tuning.maxDisplacement(j)
+        params.dt = Float(1 / Tuning.physicsHz)
+
+        // mouse & trackpad
+        let pointer = inputs.pointer.sample(display: display, dt: Float(frameDt))
+        let pointerEvents = inputs.pointer.drainEvents()
+        let mouse = settings.strength(Prefs.mouseOn, Prefs.mouse) * gain
+        params.mouse = pointer.position
+        if mouse > 0 {
+            params.mouseVel = pointer.velocity
+            params.mouseDrag = Tuning.mouseDrag * mouse
+            params.press = pointer.isDown ? Tuning.pressDent * pointer.pressure * mouse : 0
+            for e in pointerEvents {
+                switch e {
+                case .click(let p):
+                    impulses.add(ImpulseSpec(pos: pointer.position, radius: Tuning.clickRadius,
+                                             dv: Tuning.clickDV * (0.5 + p) * mouse, duration: 0.04), now: now)
+                case .forceClick:
+                    impulses.add(ImpulseSpec(pos: pointer.position, radius: Tuning.forceClickRadius,
+                                             dv: Tuning.forceClickDV * mouse, duration: 0.06), now: now)
+                    impulses.add(ImpulseSpec(pos: pointer.position, radius: Tuning.forceClickRadius * 1.8,
+                                             dv: Tuning.forceClickDV * 0.4 * mouse, radial: -1, duration: 0.08),
+                                 now: now, delay: 0.09)
+                }
+            }
+        }
+
+        // typing
+        let typing = settings.strength(Prefs.typingOn, Prefs.typing) * gain
+        for key in inputs.keyboard.drain() { keyEffects.schedule(key, into: impulses, now: now, strength: typing) }
+
+        // motion sensor
+        var shake: Float = 0
+        let sensor = settings.strength(Prefs.sensorOn, Prefs.sensor) * gain
+        if sensor > 0, let s = inputs.sensor.snapshot() {
+            let sign: Float = settings[Prefs.invertTilt] ? -1 : 1
+            var u = SIMD2<Float>(s.tilt.x, -s.tilt.y) * Tuning.tilt              // slides downhill
+            u += SIMD2<Float>(-s.linear.x, s.linear.y) * Tuning.shake          // lags behind a shake
+            u += SIMD2<Float>(s.gyro.y, -s.gyro.x) * Tuning.slosh              // roll / pitch rate
+            u *= sign * sensor
+            let m = simd_length(u)
+            if m > Tuning.uniformForceClamp { u *= Tuning.uniformForceClamp / m }
+            params.uniformForce = u
+            params.swirl = s.gyro.z * sign * Tuning.gyroSwirl * sensor
+            shake = simd_length(s.linear)
+        }
+
+        // screen motion
+        let motionGain = settings.strength(Prefs.motionOn, Prefs.motion) * gain
+        params.inertGain = Tuning.motionInertia * motionGain
+        params.lagGain = Tuning.motionLag * motionGain
+        params.swellGain = Tuning.motionSwell * motionGain
+
+        // haptics (from last frame's GPU stats)
+        let (speed, accel) = stats.read()
+        inputs.haptics.update(HapticDirector.Frame(now: now, jellySpeed: speed, motionAccel: accel,
+                                                   clicks: mouse > 0 ? pointerEvents : [], shake: shake),
+                              sensitivity: settings.strength(Prefs.hapticsOn, Prefs.haptics))
+
+        // decide the screen-motion pass: a new image, or a "settle" pass while the screen holds still
+        var analyze = false
+        var analyzeImage: MTLTexture?
+        var motionDt = 1.0 / 60
+        if let f = frame {
+            if f.id != lastFrameID {
+                lastFrameID = f.id
+                framesSinceNew = 0
+                analyze = true
+                analyzeImage = f.texture
+                if lastAnalyzed > 0 { motionDt = f.time - lastAnalyzed }
+                lastAnalyzed = f.time
+            } else {
+                framesSinceNew += 1
+                if framesSinceNew > Tuning.settleAfterFrames && framesSinceNew < Tuning.settleForFrames {
+                    analyze = true
+                    if lastAnalyzed > 0 { motionDt = now - lastAnalyzed }
+                    lastAnalyzed = now
+                }
+            }
+        }
+        motionDt = min(max(motionDt, 1.0 / 240), 0.1)
+
+        // fixed-rate physics substeps
+        physicsTime += frameDt
+        var steps = Int(physicsTime * Tuning.physicsHz)
+        physicsTime -= Double(steps) / Tuning.physicsHz
+        steps = min(steps, Tuning.maxSubsteps)
+        let active = impulses.active(now: now)
+
+        // cursor inside the jelly
+        let wantCursor = settings[Prefs.cursorInJelly] && frame != nil
+        inputs.cursor.setHidden(wantCursor)
+        let cursorImage = inputs.cursor.isHidden ? inputs.cursor.currentImage(device: gpu.device, now: now) : nil
+
+        // ---- GPU ----
+        let statBuffer = stats.next(device: gpu.device)
+        let cells = (sim: Float(sim.field.width * sim.field.height), motion: Float(motion.forces.width * motion.forces.height))
+        let sema = inflight
+        let stats = self.stats
+        cmd.addCompletedHandler { _ in
+            _ = frame                                       // keep the captured image alive for the GPU
+            stats.store(statBuffer, cells: cells)
+            sema.signal()
+        }
+
+        if let ce = cmd.makeComputeCommandEncoder() {
+            if needsClear {
+                sim.clear(ce)
+                motion.clear(ce)
+                needsClear = false
+            }
+            if analyze { motion.encode(ce, screen: analyzeImage, dt: motionDt) }
+            sim.encode(ce, params: params, impulses: active, motion: motion, steps: steps)
+            ce.setComputePipelineState(sumPSO)
+            ce.setBuffer(statBuffer, offset: 0, index: 0)
+            for (tex, sel) in [(sim.field, SIMD2<UInt32>(0, 1)), (motion.forces, SIMD2<UInt32>(1, 0))] {
+                var s = sel
+                ce.setTexture(tex, index: 0)
+                ce.setBytes(&s, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 1)
+                gpu.dispatch(ce, over: tex)
+            }
+            ce.endEncoding()
+        }
+
+        var look = CompositeParams()
+        look.shine = settings.strength(Prefs.shineOn, Prefs.shine) * Tuning.shine
+        look.fringe = settings.strength(Prefs.fringeOn, Prefs.fringe) * Tuning.fringe
+        if let c = cursorImage {
+            let size = SIMD2<Float>(Float(display.frame.width), Float(display.frame.height))
+            look.cursorOn = 1
+            look.cursorPos = pointer.position - SIMD2(Float(c.hotSpot.x), Float(c.hotSpot.y)) / size
+            look.cursorSize = SIMD2(Float(c.size.width), Float(c.size.height)) / size
+        }
+        compositor.encode(cmd, rpd, screen: frame?.texture, field: sim.field, cursor: cursorImage?.texture, params: look)
+        cmd.present(drawable)
+        cmd.commit()
+    }
+}
+
+/// GPU → CPU readback of mean jelly speed and mean screen-motion acceleration (for haptics).
+/// Written from command-buffer completion handlers, read on the main thread.
+final class GPUStats {
+    private let lock = NSLock()
+    private var buffers: [MTLBuffer] = []
+    private var index = 0
+    private var speed: Float = 0
+    private var accel: Float = 0
+
+    func next(device: MTLDevice) -> MTLBuffer {
+        if buffers.isEmpty {
+            for _ in 0..<4 { if let b = device.makeBuffer(length: 16, options: .storageModeShared) { buffers.append(b) } }
+        }
+        let b = buffers[index % buffers.count]
+        index += 1
+        memset(b.contents(), 0, 16)
+        return b
+    }
+
+    func store(_ b: MTLBuffer, cells: (sim: Float, motion: Float)) {
+        let p = b.contents().bindMemory(to: UInt32.self, capacity: 4)
+        let s = Float(p[0]) / 1000 / cells.sim, a = Float(p[1]) / 1000 / cells.motion
+        lock.withLock { speed = s; accel = a }
+    }
+
+    func read() -> (Float, Float) { lock.withLock { (speed, accel) } }
+    func reset() { lock.withLock { speed = 0; accel = 0 } }
+}

@@ -1,0 +1,57 @@
+import Foundation
+
+/// Every tunable number in the app lives here (DESIGN.md rule 2).
+/// Strengths are the values at slider = 1 and Jellyness gain = 1.
+/// "dv" values are the velocity kick an impulse delivers at its centre, in uv/s.
+enum Tuning {
+    // MARK: Grids & timing
+    static let simWidth = 320                  // jelly grid columns; rows follow the display aspect
+    static let motionWidth = 96                // screen-motion grid columns (plus a half-size level)
+    static let physicsHz: Double = 120
+    static let maxSubsteps = 4
+
+    // MARK: Jellyness knob (0 = stiff and dead … 1 = floppy and jiggly)
+    static func homeStiffness(_ j: Float) -> Float { 140 * powf(22.0 / 140.0, j) }
+    static func damping(_ j: Float) -> Float { 6.0 * powf(0.2, j) }
+    static func maxDisplacement(_ j: Float) -> Float { 0.04 + 0.08 * j }
+    static func forceGain(_ j: Float) -> Float { 0.45 * powf(4.9, j) }      // 1.0 at j = 0.5
+
+    // MARK: Mouse & trackpad
+    static let mouseDrag: Float = 5.6
+    static let mouseVelocityClamp: Float = 8
+    static let pressDent: Float = 1.6          // continuous dent while pressed, × pressure
+    static let clickDV: Float = 0.09           // × (0.5 + pressure)
+    static let clickRadius: Float = 0.11
+    static let forceClickDV: Float = 0.45
+    static let forceClickRadius: Float = 0.17
+
+    // MARK: Typing
+    static let keyDV: Float = 0.6              // an ordinary key, nearest row
+    static let keyRowSpacing: Float = 0.045    // how far each keyboard row sits below the screen (uv)
+    static let keyboardWidth: Float = 0.9      // keyboard width as a fraction of the screen width
+
+    // MARK: Screen motion
+    static let motionInertia: Float = 0.6      // acceleration → jelly inertia
+    static let motionLag: Float = 3.0          // velocity → jelly trails moving things
+    static let motionSwell: Float = 6.0        // fresh content → bulge
+    static let habituationRate: Float = 1.0    // 1/s
+    static let settleAfterFrames = 3           // no new frame for this many display frames → "held still"
+    static let settleForFrames = 60            // keep settling the motion state this long
+
+    // MARK: Motion sensor
+    static let tilt: Float = 10
+    static let shake: Float = 14
+    static let slosh: Float = 0.02
+    static let gyroSwirl: Float = 0.06
+    static let uniformForceClamp: Float = 28
+
+    // MARK: Look
+    static let shine: Float = 0.7              // highlight at slider = 1
+    static let fringe: Float = 0.36            // dispersion at slider = 1
+
+    // MARK: Haptics
+    static let hapticJump: Float = 0.00045     // sudden gain in mean jelly speed
+    static let hapticMotion: Float = 0.6       // mean screen-motion acceleration
+    static let hapticWobble: Float = 0.001     // mean jelly speed for idle wobble ticks
+    static let hapticShake: Float = 0.3        // g of linear acceleration
+}

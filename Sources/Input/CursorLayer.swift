@@ -1,0 +1,76 @@
+import Cocoa
+import Metal
+
+/// "Cursor in the jelly": hides the real cursor and hands the engine the current cursor image so
+/// it can be drawn *inside* the warped screen.
+///
+/// Hiding the cursor while another app is frontmost uses the long-standing WindowServer connection
+/// property "SetsCursorInBackground". If that isn't available, the real cursor stays visible and
+/// nothing is drawn (never a double cursor). WindowServer restores the cursor if we crash.
+final class CursorLayer {
+    struct Image {
+        let texture: MTLTexture
+        let hotSpot: CGPoint          // points from the image's top-left
+        let size: CGSize              // points
+    }
+
+    /// True while the settings panel is open: the real cursor must stay usable over it.
+    var suppressed = false { didSet { if suppressed { setHidden(false) } } }
+    private(set) var isHidden = false
+    private let canHideInBackground: Bool
+    private var image: Image?
+    private var imageKey: Int?
+    private var lastPoll = 0.0
+
+    init() {
+        typealias ConnFn = @convention(c) () -> Int32
+        typealias SetPropFn = @convention(c) (Int32, Int32, CFString, CFTypeRef) -> Int32
+        let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+        guard let c = dlsym(rtldDefault, "_CGSDefaultConnection") ?? dlsym(rtldDefault, "CGSMainConnectionID"),
+              let s = dlsym(rtldDefault, "CGSSetConnectionProperty") else {
+            canHideInBackground = false
+            return
+        }
+        let conn = unsafeBitCast(c, to: ConnFn.self)()
+        let r = unsafeBitCast(s, to: SetPropFn.self)(conn, conn, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
+        canHideInBackground = r == 0
+        if !canHideInBackground { Log.info("Cursor: can't hide the cursor in the background on this system") }
+    }
+
+    /// Hide (or show) the real cursor. Idempotent; respects `suppressed`.
+    func setHidden(_ hide: Bool) {
+        let target = hide && !suppressed && canHideInBackground
+        guard target != isHidden else { return }
+        if target { CGDisplayHideCursor(CGMainDisplayID()) } else { CGDisplayShowCursor(CGMainDisplayID()) }
+        isHidden = target
+    }
+
+    /// The current system cursor as a texture, refreshed ~10×/s. Main thread.
+    func currentImage(device: MTLDevice, now: Double) -> Image? {
+        if now - lastPoll > 0.1 {
+            lastPoll = now
+            refresh(device: device)
+        }
+        return image
+    }
+
+    private func refresh(device: MTLDevice) {
+        guard let cursor = NSCursor.currentSystem else { return }
+        let ns = cursor.image
+        let key = ns.tiffRepresentation?.hashValue ?? 0
+        guard key != imageKey else { return }
+        let scale: CGFloat = 2
+        let w = max(1, Int(ns.size.width * scale)), h = max(1, Int(ns.size.height * scale))
+        var rect = CGRect(x: 0, y: 0, width: CGFloat(w), height: CGFloat(h))
+        guard let cg = ns.cgImage(forProposedRect: &rect, context: nil, hints: nil),
+              let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: w, height: h, mipmapped: false)
+        guard let tex = device.makeTexture(descriptor: td), let data = ctx.data else { return }
+        tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: data, bytesPerRow: w * 4)
+        image = Image(texture: tex, hotSpot: cursor.hotSpot, size: ns.size)
+        imageKey = key
+    }
+}

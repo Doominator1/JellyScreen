@@ -1,0 +1,141 @@
+import Cocoa
+
+/// Owns every component and wires them together. Holds no effect logic of its own.
+final class AppController: NSObject, NSApplicationDelegate {
+    private let settings = Settings.shared
+    private let keyboard = KeyboardInput()
+    private let pointer = PointerInput()
+    private let sensor = MotionSensor()
+    private let haptics = HapticDirector()
+    private let cursor = CursorLayer()
+    private var gpu: GPUContext!
+    private var overlay: OverlayWindow?
+    private var engine: JellyEngine?
+    private var panel: SettingsPanel!
+    private var icon: MenuBarIcon!
+    private var system: SystemEvents!
+    private var paused = false
+    private var wasEnabled = false
+    private var panelShownOnce = false
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        GPUTypes.verifyLayouts()
+        guard let gpu = GPUContext() else { fail("JellyScreen couldn't start its GPU renderer."); return }
+        self.gpu = gpu
+        if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
+
+        sensor.startListening()
+        keyboard.onHotkey = { [weak self] in self?.togglePanel() }
+        keyboard.start()
+        pointer.start()
+
+        icon = MenuBarIcon { [weak self] in self?.togglePanel() }
+        panel = SettingsPanel(settings: settings)
+        panel.onQuit = { NSApp.terminate(nil) }
+        panel.onVisibilityChange = { [weak self] visible in
+            guard let self = self else { return }
+            self.cursor.suppressed = visible
+            if visible && !self.panelShownOnce {      // make sure the capture excludes the panel too
+                self.panelShownOnce = true
+                self.engine?.frames.refreshExclusions()
+            }
+        }
+        settings.onChange = { [weak self] name in self?.settingChanged(name) }
+        system = SystemEvents(onPause: { [weak self] in self?.setPaused(true) },
+                              onResume: { [weak self] in self?.setPaused(false) },
+                              onDisplayChange: { [weak self] in self?.rebuildDisplay() })
+
+        rebuildDisplay()
+        if settings[Prefs.sensorOn] { sensor.launchHelperIfNeeded() }
+        if !settings[Prefs.hasShownPanel] {
+            settings[Prefs.hasShownPanel] = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in self?.togglePanel() }
+        }
+        Log.info("running — click the jelly in the menu bar or press ⌃⌥J for settings")
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        cursor.setHidden(false)
+        engine?.frames.stop()
+        sensor.stopListening()
+    }
+
+    // MARK: - Wiring
+
+    private func togglePanel() { panel.toggle(anchor: icon.buttonFrame) }
+
+    private func settingChanged(_ name: String) {
+        switch name {
+        case Prefs.enabled.name, "*":
+            if settings[Prefs.enabled] != wasEnabled { applyRunState() }
+            if name == "*" { panel.sync() }
+        case Prefs.sensorOn.name:
+            if settings[Prefs.sensorOn] { sensor.launchHelperIfNeeded() }
+        default:
+            break
+        }
+    }
+
+    /// (Re)create the overlay and engine for the current main display.
+    private func rebuildDisplay() {
+        engine?.frames.stop()
+        overlay?.metalView.isPaused = true
+        overlay?.orderOut(nil)
+        cursor.setHidden(false)
+        guard let screen = NSScreen.screens.first else { return }
+        let display = DisplayInfo(screen: screen)
+        let inputs = EngineInputs(keyboard: keyboard, pointer: pointer, sensor: sensor, haptics: haptics, cursor: cursor)
+        guard let engine = JellyEngine(gpu: gpu, display: display, inputs: inputs) else {
+            fail("JellyScreen couldn't set up its renderer.")
+            return
+        }
+        let overlay = OverlayWindow(display: display, device: gpu.device)
+        overlay.metalView.delegate = engine
+        self.engine = engine
+        self.overlay = overlay
+        wasEnabled = false
+        applyRunState()
+    }
+
+    private func setPaused(_ p: Bool) {
+        guard paused != p else { return }
+        paused = p
+        Log.debug(p ? "paused (sleep / lock)" : "resuming")
+        applyRunState()
+    }
+
+    /// Start or stop everything according to the On switch and sleep/lock state.
+    private func applyRunState() {
+        guard let engine = engine, let overlay = overlay else { return }
+        let on = settings[Prefs.enabled]
+        let run = on && !paused
+        if run {
+            let switchedOn = !wasEnabled
+            engine.reset(wobble: switchedOn)
+            overlay.orderFrontRegardless()            // transparent until the first frame
+            overlay.metalView.isPaused = false
+            engine.frames.start(display: engine.display) { [weak self] in self?.excludedWindowIDs() ?? [] }
+        } else {
+            overlay.metalView.isPaused = true
+            overlay.orderOut(nil)
+            engine.frames.stop()
+            cursor.setHidden(false)
+        }
+        icon.setOn(on, animated: on && !wasEnabled)
+        wasEnabled = on
+    }
+
+    /// Windows hidden from the capture: the overlay first (required), then the panel.
+    private func excludedWindowIDs() -> [CGWindowID] {
+        [overlay, panel].compactMap { $0 }.map { CGWindowID($0.windowNumber) }
+    }
+
+    private func fail(_ message: String) {
+        Log.info(message)
+        let a = NSAlert()
+        a.messageText = message
+        a.informativeText = "Rebuild with ./build.sh and open build/JellyScreen.app."
+        a.runModal()
+        NSApp.terminate(nil)
+    }
+}
