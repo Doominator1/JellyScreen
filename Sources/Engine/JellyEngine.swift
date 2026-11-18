@@ -36,6 +36,8 @@ final class JellyEngine: NSObject, MTKViewDelegate {
     private var lastAnalyzed = 0.0
     private var framesSinceNew = 0
     private var wobblePending = false
+    /// True while the switch-off animation plays (the engine keeps drawing although "enabled" is off).
+    private(set) var isWindingDown = false
 
     init?(gpu: GPUContext, display: DisplayInfo, inputs: EngineInputs) {
         guard let sim = JellySimulation(gpu: gpu, aspect: display.aspect),
@@ -61,10 +63,23 @@ final class JellyEngine: NSObject, MTKViewDelegate {
         inputs.cursor.setHidden(false)
     }
 
+    /// Play the switch-off implosion. `completion` runs (main queue) when it's done.
+    func windDown(completion: @escaping () -> Void) {
+        guard frames.latest != nil else { completion(); return }
+        isWindingDown = true
+        wobblePending = false
+        SwitchOffWobble.schedule(into: impulses, now: CACurrentMediaTime(),
+                                 gain: Tuning.forceGain(Float(settings[Prefs.jellyness])))
+        DispatchQueue.main.asyncAfter(deadline: .now() + SwitchOffWobble.duration) { [weak self] in
+            self?.isWindingDown = false
+            completion()
+        }
+    }
+
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     func draw(in view: MTKView) {
-        guard settings[Prefs.enabled] else { return }
+        guard settings[Prefs.enabled] || isWindingDown else { return }
         guard inflight.wait(timeout: .now()) == .success else { return }
         guard let cmd = gpu.queue.makeCommandBuffer(), let rpd = view.currentRenderPassDescriptor,
               let drawable = view.currentDrawable else { inflight.signal(); return }

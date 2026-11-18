@@ -42,6 +42,23 @@ final class ImpulseQueue {
     }
 }
 
+/// The switch-off "implosion": everything collapses inward toward the centre, with a few pulls
+/// scattered across the screen, while the overlay fades out.
+enum SwitchOffWobble {
+    static let duration = 0.65
+
+    static func schedule(into q: ImpulseQueue, now: Double, gain: Float) {
+        let g = max(gain, 0.5)
+        q.add(ImpulseSpec(pos: [0.5, 0.5], radius: 0.45, dv: 1.0 * g, radial: -1, duration: 0.12), now: now)
+        for i in 0..<12 {
+            let a = Float(i) / 12 * 2 * .pi
+            let pos = SIMD2<Float>(0.5 + 0.38 * cos(a), 0.5 + 0.38 * sin(a))
+            q.add(ImpulseSpec(pos: pos, radius: 0.12, dv: 0.5 * g, dir: (SIMD2<Float>(0.5, 0.5) - pos) * 2, radial: 0,
+                              duration: 0.08), now: now, delay: 0.04)
+        }
+    }
+}
+
 /// The switch-on "big bang": the whole screen erupts at once, a field of bursts everywhere with
 /// random sizes and directions, then a second, softer aftershock, so it settles everywhere at once
 /// rather than spreading out from one point.

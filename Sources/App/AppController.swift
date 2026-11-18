@@ -46,6 +46,26 @@ final class AppController: NSObject, NSApplicationDelegate {
         Log.info("running — click the jelly in the menu bar or press ⌃⌥J for settings")
     }
 
+    /// Quitting plays the switch-off animation first.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let engine = engine, let overlay = overlay, overlay.isVisible, !engine.isWindingDown else { return .terminateNow }
+        windDown(engine, overlay) { NSApp.reply(toApplicationShouldTerminate: true) }
+        return .terminateLater
+    }
+
+    /// Implode, fading the overlay out over the second half, then call `done`.
+    private func windDown(_ engine: JellyEngine, _ overlay: OverlayWindow, done: @escaping () -> Void) {
+        cursor.setHidden(false)
+        engine.windDown(completion: done)
+        DispatchQueue.main.asyncAfter(deadline: .now() + SwitchOffWobble.duration * 0.4) {
+            guard engine.isWindingDown else { return }     // switched back on mid-animation
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = SwitchOffWobble.duration * 0.6
+                overlay.animator().alphaValue = 0
+            }
+        }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         cursor.setHidden(false)
         engine?.frames.stop()
@@ -104,6 +124,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         if run {
             let switchedOn = !wasEnabled
             engine.reset(wobble: switchedOn)
+            overlay.alphaValue = 1
             overlay.orderFrontRegardless()            // transparent until the first frame
             overlay.metalView.isPaused = false
             // Other windows at high levels can come forward later; keep the jelly above all of them.
@@ -115,10 +136,15 @@ final class AppController: NSObject, NSApplicationDelegate {
         } else {
             keepOnTop?.invalidate()
             keepOnTop = nil
-            overlay.metalView.isPaused = true
-            overlay.orderOut(nil)
-            engine.frames.stop()
-            cursor.setHidden(false)
+            let stop = { [weak self] in
+                guard let self = self, !(self.settings[Prefs.enabled] && !self.paused) else { return }
+                overlay.metalView.isPaused = true
+                overlay.orderOut(nil)
+                engine.frames.stop()
+                self.cursor.setHidden(false)
+            }
+            // Switching off by hand gets the implosion; sleep/lock just stops.
+            if wasEnabled && !on && overlay.isVisible { windDown(engine, overlay, done: stop) } else { stop() }
         }
         icon.setOn(on, animated: on && !wasEnabled)
         wasEnabled = on
