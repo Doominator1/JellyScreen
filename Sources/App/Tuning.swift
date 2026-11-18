@@ -40,10 +40,16 @@ enum Tuning {
     // MARK: Screen motion
     static let motionCarry: Float = 9.0        // velocity → moving things drag the jelly along
     static let motionInertia: Float = 1.1      // acceleration → lurch on start, fling on stop
-    static let motionPop: Float = 18           // new small content (a typed letter) pops the jelly
+    static let popWidth = 360                  // pop-in map columns (≈4 pt cells on a laptop screen)
+    static let popIn: Float = 0.012            // bulge around newly appeared content (uv per unit), × Screen motion
     static let habituationRate: Float = 1.0    // 1/s
     static let settleAfterFrames = 3           // no new frame for this many display frames → "held still"
     static let settleForFrames = 60            // keep settling the motion state this long
+
+    // MARK: Idle (skips frames where nothing would change on screen)
+    static let restVelocity: Float = 2e-4      // uv/s: below this everywhere, the jelly counts as at rest
+    static let quietFramesBeforeIdle = 4       // GPU stats lag a few frames; wait this many quiet ones
+    static let cursorRefresh = 0.1             // s: redraw at least this often with the cursor in the jelly
 
     // MARK: Motion sensor
     static let tilt: Float = 10

@@ -60,6 +60,16 @@ it into body-sized forces: the jelly trails moving things, is pushed back when t
 forward when they stop, and bulges where new content appears. When the screen holds still,
 ScreenCaptureKit sends nothing, so "settle" passes feed zero motion — that's what makes stops land.
 
+## New content popping in
+
+A separate fine map, with cells of about 4 pt, compares full colour between frames. A change counts as an *appearance* only where the motion analysis on that same frame sees no movement, so drags, scrolling and the background revealed behind a moving window never pop. Each appearance gets two decaying envelopes, a fast one and a slow one. Their difference rises instantly, dips slightly negative, then settles. The negative gradient of that energy, smoothed with a gaussian, becomes a small displacement in the final render, so the content right around a new letter bulges out, overshoots a little and settles in about 0.3 s. This happens at render time, not in the physics grid: the grid's springs are far too stiff to localise anything the size of a letter.
+
+## Performance
+
+- **Idle frames are skipped.** If there's no new screen frame, the jelly is at rest (max velocity on the GPU below `Tuning.restVelocity`) and no input changed, `draw` returns before taking a drawable. The window keeps the last frame, which is pixel-identical.
+- **The display shader does one filtered lookup per pixel.** `prepK` packs displacement and divergence per grid cell into a half-float texture after physics, so each pixel does a single hardware-filtered read instead of 20 manual reads. Resting pixels then do a single screen read.
+- **Screen analysis only runs on new frames,** or for about a second of settle passes after the screen stops changing.
+
 ## The motion sensor
 
 Apple Silicon MacBooks have an undocumented accelerometer + gyroscope behind

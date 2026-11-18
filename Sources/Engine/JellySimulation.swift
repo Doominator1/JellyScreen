@@ -4,19 +4,22 @@ import Metal
 final class JellySimulation {
     /// xy = displacement (uv), zw = velocity (uv/s). Always the latest state after `encode`.
     private(set) var field: MTLTexture
+    /// Per-cell render data (half float, hardware-filterable): xy = displacement, z = divergence.
+    private(set) var renderField: MTLTexture
     private var scratch: MTLTexture
     private let gpu: GPUContext
-    private let stepPSO: MTLComputePipelineState
+    private let stepPSO, prepPSO: MTLComputePipelineState
 
     init?(gpu: GPUContext, aspect: Float) {
         self.gpu = gpu
         let w = Tuning.simWidth, h = max(64, Int((Float(w) / aspect).rounded()))
-        guard let p = gpu.compute("stepK"),
-              let a = gpu.texture(.rgba32Float, w, h), let b = gpu.texture(.rgba32Float, w, h) else { return nil }
-        stepPSO = p; field = a; scratch = b
+        guard let p = gpu.compute("stepK"), let pr = gpu.compute("prepK"),
+              let a = gpu.texture(.rgba32Float, w, h), let b = gpu.texture(.rgba32Float, w, h),
+              let r = gpu.texture(.rgba16Float, w, h) else { return nil }
+        stepPSO = p; prepPSO = pr; field = a; scratch = b; renderField = r
     }
 
-    func clear(_ ce: MTLComputeCommandEncoder) { gpu.clear(ce, [field, scratch]) }
+    func clear(_ ce: MTLComputeCommandEncoder) { gpu.clear(ce, [field, scratch, renderField]) }
 
     func encode(_ ce: MTLComputeCommandEncoder, params: SimParams, impulses: [Impulse],
                 motion: MotionAnalyzer, steps: Int) {
@@ -28,8 +31,6 @@ final class JellySimulation {
 
         ce.setComputePipelineState(stepPSO)
         ce.setTexture(motion.forces, index: 2)
-        ce.setTexture(motion.fresh, index: 3)
-        ce.setTexture(motion.novel, index: 4)
         ce.setBytes(&p, length: MemoryLayout<SimParams>.stride, index: 0)
         imps.withUnsafeBytes { ce.setBytes($0.baseAddress!, length: $0.count, index: 1) }
         for _ in 0..<steps {
@@ -38,5 +39,9 @@ final class JellySimulation {
             gpu.dispatch(ce, over: field)
             swap(&field, &scratch)
         }
+        ce.setComputePipelineState(prepPSO)
+        ce.setTexture(field, index: 0)
+        ce.setTexture(renderField, index: 1)
+        gpu.dispatch(ce, over: renderField)
     }
 }

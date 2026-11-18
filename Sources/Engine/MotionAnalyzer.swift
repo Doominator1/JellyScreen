@@ -12,11 +12,10 @@ final class MotionAnalyzer {
     /// x = freshly appeared content on the coarse grid (lightly blurred, habituated) — a measure of
     /// how BIG a change is.
     private(set) var fresh: MTLTexture
-    /// z = novelty at the jelly grid's own resolution — where small new things (letters) appear.
-    private(set) var novel: MTLTexture
-    private var novelNext: MTLTexture
-    private var lumaPix, lumaPixPrev: MTLTexture
-    private let novPSO: MTLComputePipelineState
+    /// Pop-in map (≈4 pt cells): xy = displacement per unit strength around newly appeared content.
+    private(set) var popDisplacement: MTLTexture
+    private var popColor, popColorPrev, popState, popStateNext: MTLTexture
+    private let colorPSO, popPSO, popSpreadPSO: MTLComputePipelineState
 
     private let gpu: GPUContext
     private let lumaPSO, flowPSO, mergePSO, motionPSO, spreadPSO: MTLComputePipelineState
@@ -28,12 +27,14 @@ final class MotionAnalyzer {
     init?(gpu: GPUContext, aspect: Float) {
         self.gpu = gpu
         guard let l = gpu.compute("lumaK"), let f = gpu.compute("flowK"), let m = gpu.compute("mergeK"),
-              let mo = gpu.compute("motionK"), let sp = gpu.compute("spreadK"), let nv = gpu.compute("novK") else { return nil }
-        novPSO = nv
-        let pw = Tuning.simWidth, ph = max(64, Int((Float(pw) / aspect).rounded()))     // same grid as the jelly
-        guard let lp = gpu.texture(.r32Float, pw, ph), let lpp = gpu.texture(.r32Float, pw, ph),
-              let n0 = gpu.texture(.rgba32Float, pw, ph), let n1 = gpu.texture(.rgba32Float, pw, ph) else { return nil }
-        lumaPix = lp; lumaPixPrev = lpp; novel = n0; novelNext = n1
+              let mo = gpu.compute("motionK"), let sp = gpu.compute("spreadK"),
+              let co = gpu.compute("colorK"), let po = gpu.compute("popK"), let ps = gpu.compute("popSpreadK") else { return nil }
+        colorPSO = co; popPSO = po; popSpreadPSO = ps
+        let pw = Tuning.popWidth, ph = max(64, Int((Float(pw) / aspect).rounded()))
+        guard let c0 = gpu.texture(.rgba16Float, pw, ph), let c1 = gpu.texture(.rgba16Float, pw, ph),
+              let s0 = gpu.texture(.rgba32Float, pw, ph), let s1 = gpu.texture(.rgba32Float, pw, ph),
+              let pd = gpu.texture(.rgba16Float, pw, ph) else { return nil }
+        popColor = c0; popColorPrev = c1; popState = s0; popStateNext = s1; popDisplacement = pd
         lumaPSO = l; flowPSO = f; mergePSO = m; motionPSO = mo; spreadPSO = sp
 
         let w = Tuning.motionWidth, h = max(24, Int((Float(w) / aspect).rounded()))
@@ -54,7 +55,7 @@ final class MotionAnalyzer {
     func clear(_ ce: MTLComputeCommandEncoder) {
         gpu.clear(ce, [lumaFine, lumaFinePrev, lumaCoarse, lumaCoarsePrev, flowFine, flowCoarse, merged,
                        state, stateNext, habit, habitNext, forces, fresh,
-                       lumaPix, lumaPixPrev, novel, novelNext])
+                       popColor, popColorPrev, popState, popStateNext, popDisplacement])
         seeded = false
     }
 
@@ -64,13 +65,13 @@ final class MotionAnalyzer {
             if !seeded {          // seed "previous" so the very first frame isn't one giant change
                 luma(ce, screen, into: lumaFine, taps: 6)
                 luma(ce, screen, into: lumaCoarse, taps: 8)
-                luma(ce, screen, into: lumaPix, taps: 3)
+                color(ce, screen, into: popColor)
                 seeded = true
             }
             swap(&lumaFine, &lumaFinePrev)
             swap(&lumaCoarse, &lumaCoarsePrev)
-            swap(&lumaPix, &lumaPixPrev)
-            luma(ce, screen, into: lumaPix, taps: 3)
+            swap(&popColor, &popColorPrev)
+            color(ce, screen, into: popColor)
             luma(ce, screen, into: lumaFine, taps: 6)
             luma(ce, screen, into: lumaCoarse, taps: 8)
             flow(ce, lumaFine, lumaFinePrev, into: flowFine)
@@ -79,14 +80,6 @@ final class MotionAnalyzer {
             ce.setTexture(flowFine, index: 0); ce.setTexture(flowCoarse, index: 1); ce.setTexture(merged, index: 2)
             gpu.dispatch(ce, over: merged)
         }
-
-        // fine novelty (a settle pass compares the image with itself, so novelty decays)
-        ce.setComputePipelineState(novPSO)
-        ce.setTexture(lumaPix, index: 0)
-        ce.setTexture(screen == nil ? lumaPix : lumaPixPrev, index: 1)
-        ce.setTexture(novel, index: 2); ce.setTexture(novelNext, index: 3)
-        gpu.dispatch(ce, over: novel)
-        swap(&novel, &novelNext)
 
         var mp = MotionParams(dt: Float(dt), habitRate: Tuning.habituationRate, synthetic: screen == nil ? 1 : 0)
         ce.setComputePipelineState(motionPSO)
@@ -102,6 +95,26 @@ final class MotionAnalyzer {
         ce.setTexture(state, index: 0); ce.setTexture(habit, index: 1)
         ce.setTexture(forces, index: 2); ce.setTexture(fresh, index: 3)
         gpu.dispatch(ce, over: forces)
+
+        // new content popping in: runs after the motion state, so it can tell "appeared" from "moved"
+        ce.setComputePipelineState(popPSO)
+        ce.setTexture(popColor, index: 0)
+        ce.setTexture(screen == nil ? popColor : popColorPrev, index: 1)
+        ce.setTexture(popState, index: 2); ce.setTexture(popStateNext, index: 3)
+        ce.setTexture(forces, index: 4); ce.setTexture(merged, index: 5)
+        ce.setBytes(&mp, length: MemoryLayout<MotionParams>.stride, index: 0)
+        gpu.dispatch(ce, over: popState)
+        swap(&popState, &popStateNext)
+        ce.setComputePipelineState(popSpreadPSO)
+        ce.setTexture(popState, index: 0); ce.setTexture(popDisplacement, index: 1)
+        gpu.dispatch(ce, over: popDisplacement)
+    }
+
+    private func color(_ ce: MTLComputeCommandEncoder, _ screen: MTLTexture, into out: MTLTexture) {
+        ce.setComputePipelineState(colorPSO)
+        ce.setTexture(screen, index: 0)
+        ce.setTexture(out, index: 1)
+        gpu.dispatch(ce, over: out)
     }
 
     private func luma(_ ce: MTLComputeCommandEncoder, _ screen: MTLTexture, into out: MTLTexture, taps: UInt32) {

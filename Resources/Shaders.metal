@@ -8,10 +8,12 @@
 //
 // Pipeline per display frame:
 //   screen-motion analysis (only when a new frame arrived, or while things settle):
-//     lumaK → flowK (two scales) → mergeK → motionK → spreadK
-//   physics: stepK × N substeps (120 Hz)
-//   stats:   sumK (feeds haptics)
+//     lumaK → flowK (two scales) → mergeK → motionK → spreadK      (motion)
+//     colorK → popK → popSpreadK                                   (new content popping in)
+//   physics: stepK × N substeps (120 Hz), then prepK (per-cell render data)
+//   stats:   sumK / maxK (haptics, idle detection)
 //   display: vs + fs
+// Frames where nothing changed are skipped entirely on the CPU side.
 
 #include <metal_stdlib>
 using namespace metal;
@@ -29,7 +31,7 @@ struct SimParams {
     float  swirl;          // gyro yaw rate
     float  inertGain;      // screen motion: acceleration → inertia (lurch on start, fling on stop)
     float  carryGain;      // screen motion: moving things drag the jelly with them
-    float  popGain;        // newly appeared small content (a typed letter) pops in
+    float  pad0;
     float  dt;             // physics substep (s)
     int    impulseCount;
 };
@@ -60,7 +62,7 @@ struct CompositeParams {
     float  lensRadius;     // the soft lens that always sits under the cursor (height units)
     float2 mouse;          // uv
     float  lensStrength;   // 0 = off
-    float  pad;
+    float  popStrength;    // pop-in bulge around newly appeared content (0 = off)
 };
 
 constant float GRID_K       = 5000.0;   // neighbour coupling (wave speed). Stable below ~6000 at 120 Hz.
@@ -175,24 +177,6 @@ kernel void mergeK(texture2d<float, access::read>  fine   [[texture(0)]],
     out.write(float4(mix(f1.xy, c, wc), 0, max(f1.w, f2.w)), gid);
 }
 
-// Fine-scale novelty at the jelly grid's own resolution (~9 px cells), so a single typed letter
-// fills a cell. Change a cell isn't used to is "novel"; constantly changing cells (video, spinners)
-// raise their baseline and stop registering. out: z = novelty (smoothed), w = baseline.
-kernel void novK(texture2d<float, access::read>  cur  [[texture(0)]],
-                 texture2d<float, access::read>  prev [[texture(1)]],
-                 texture2d<float, access::read>  oldN [[texture(2)]],
-                 texture2d<float, access::write> newN [[texture(3)]],
-                 uint2 gid [[thread_position_in_grid]]) {
-    int w = int(cur.get_width()), h = int(cur.get_height());
-    if (int(gid.x) >= w || int(gid.y) >= h) return;
-    if (gid.x < 2 || gid.y < 2 || int(gid.x) > w - 3 || int(gid.y) > h - 3) { newN.write(float4(0), gid); return; }
-    float change = fabs(cur.read(gid).x - prev.read(gid).x);
-    float4 o = oldN.read(gid);
-    float novel = max(0.0, change - o.w * 1.5 - 0.01);
-    float base = o.w + (change - o.w) * 0.04;
-    newN.write(float4(0, 0, mix(o.z, novel, 0.6), base), gid);
-}
-
 // Per-cell motion state. state: xy = velocity (uv/s), zw = acceleration (uv/s²).
 // habit: x = fresh-content level (held, decaying), y = change baseline, z = long-term busyness.
 kernel void motionK(texture2d<float, access::read>  flow     [[texture(0)]],
@@ -258,13 +242,93 @@ kernel void spreadK(texture2d<float, access::read>  state  [[texture(0)]],
     fresh.write(float4(fsum / fw, 0, 0, 0), gid);
 }
 
+// MARK: - New content popping in
+//
+// A separate fine map (≈4 pt cells, full colour) of where something APPEARED — as opposed to
+// moved. A cell whose colour changes, where the motion analysis sees no movement, gets a burst of
+// "pop" energy with two envelopes (fast and slow); their difference rises instantly, dips slightly
+// negative and settles, which the display turns into a bulge-out / slight-overshoot / settle around
+// the new content. Cells that keep changing (a blinking caret, video) raise their baseline and stop
+// popping.
+
+// Average colour per pop cell.
+kernel void colorK(texture2d<float, access::sample> scr [[texture(0)]],
+                   texture2d<float, access::write>  out [[texture(1)]],
+                   uint2 gid [[thread_position_in_grid]]) {
+    uint w = out.get_width(), h = out.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float2 cell = 1.0 / float2(w, h);
+    float2 uv0 = float2(gid) * cell;
+    float3 acc = float3(0);
+    for (uint i = 0; i < 3; i++)
+        for (uint j = 0; j < 3; j++)
+            acc += scr.sample(s, uv0 + (float2(i, j) + 0.5) / 3.0 * cell, level(0)).rgb;
+    out.write(float4(acc / 9.0, 1), gid);
+}
+
+// state: x = fast envelope, y = slow envelope, z = change baseline.
+kernel void popK(texture2d<float, access::read>  cur      [[texture(0)]],
+                 texture2d<float, access::read>  prev     [[texture(1)]],
+                 texture2d<float, access::read>  stateIn  [[texture(2)]],
+                 texture2d<float, access::write> stateOut [[texture(3)]],
+                 texture2d<float, access::read>  forces   [[texture(4)]],   // motion grid: zw = velocity
+                 texture2d<float, access::read>  flowNow  [[texture(5)]],   // motion grid: xy = this frame's flow
+                 constant MotionParams& mp [[buffer(0)]],
+                 uint2 gid [[thread_position_in_grid]]) {
+    uint w = cur.get_width(), h = cur.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float4 s = stateIn.read(gid);
+    float change = 0.0;
+    if (mp.synthetic == 0) {
+        float3 dc = fabs(cur.read(gid).rgb - prev.read(gid).rgb);
+        change = max(dc.r, max(dc.g, dc.b));
+    }
+    float novel = max(0.0, change - s.z * 1.5 - 0.006);
+    float k = 1.0 - exp(-mp.dt * mp.habitRate * 2.0);
+    float base = mp.synthetic != 0 ? s.z : s.z + (change - s.z) * k;
+
+    // motion explains it? (smoothed motion, plus this very frame's flow) → no pop
+    float2 uv = (float2(gid) + 0.5) / float2(w, h);
+    float2 fsz = float2(flowNow.get_width(), flowNow.get_height());
+    float speed = max(length(bilerp(forces, uv).zw), length(bilerp(flowNow, uv).xy / fsz) / mp.dt);
+    float stillness = 1.0 / (1.0 + pow(speed / 0.04, 2.0));
+    float kick = saturate(novel * 6.0) * stillness;
+
+    float e1 = max(s.x * exp(-mp.dt / 0.10), kick);
+    float e2 = max(s.y * exp(-mp.dt / 0.28), kick);
+    stateOut.write(float4(e1, e2, base, 0), gid);
+}
+
+// Pop energy → a smooth displacement field: minus the gradient of the gaussian-blurred energy
+// (derivative-of-gaussian), so content right around a new appearance bulges out from it.
+// out: xy = displacement per unit strength.
+kernel void popSpreadK(texture2d<float, access::read>  state [[texture(0)]],
+                       texture2d<float, access::write> out   [[texture(1)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+    int w = int(state.get_width()), h = int(state.get_height());
+    if (int(gid.x) >= w || int(gid.y) >= h) return;
+    const float sigma = 1.3;
+    float2 g = float2(0);
+    float wsum = 0;
+    for (int dy = -3; dy <= 3; dy++) {
+        for (int dx = -3; dx <= 3; dx++) {
+            uint2 q = uint2(clamp(int2(gid) + int2(dx, dy), int2(0), int2(w - 1, h - 1)));
+            float wt = exp(-float(dx * dx + dy * dy) / (2.0 * sigma * sigma));
+            float4 s = state.read(q);
+            float energy = 1.6 * s.x - 0.6 * s.y;      // pop, slight overshoot, settle
+            g += energy * wt * float2(dx, dy);
+            wsum += wt;
+        }
+    }
+    out.write(float4(-g / (wsum * sigma * sigma), 0, 0), gid);
+}
+
 // MARK: - Physics
 
 kernel void stepK(texture2d<float, access::read>  src    [[texture(0)]],
                   texture2d<float, access::write> dst    [[texture(1)]],
                   texture2d<float, access::read>  forces [[texture(2)]],
-                  texture2d<float, access::read>  fresh  [[texture(3)]],
-                  texture2d<float, access::read>  novel  [[texture(4)]],
                   constant SimParams& p [[buffer(0)]],
                   constant Impulse* imps [[buffer(1)]],
                   uint2 gid [[thread_position_in_grid]]) {
@@ -312,16 +376,6 @@ kernel void stepK(texture2d<float, access::read>  src    [[texture(0)]],
     float4 m = bilerp(forces, uv);
     force += m.zw * p.carryGain - m.xy * p.inertGain;
 
-    // new small content pops in: the jelly ripples outward from a freshly typed letter (the fine
-    // novelty gradient), scaled down where the coarse grid sees a large changed area — so letters,
-    // icons and cursors-in-text pop, while big changes (a window opening) don't jiggle
-    float nx = novel.read(gid + uint2(1, 0)).z - novel.read(gid - uint2(1, 0)).z;
-    float ny = novel.read(gid + uint2(0, 1)).z - novel.read(gid - uint2(0, 1)).z;
-    float area = bilerp(fresh, uv).x;
-    float smallness = 1.0 / (1.0 + area * 60.0);
-    float moving = 1.0 / (1.0 + 3.0 * length(m.zw) * 10.0);     // moving things don't also pop
-    force += -float2(nx, ny) * p.popGain * smallness * moving;
-
     v += force * p.dt;
     d += v * p.dt;
     // soft limit: big hits squash progressively instead of hitting a wall (which creased the jelly)
@@ -332,6 +386,32 @@ kernel void stepK(texture2d<float, access::read>  src    [[texture(0)]],
         v *= mix(1.0, 0.92, saturate((dl - soft) / p.maxD));
     }
     dst.write(float4(d, v), gid);
+}
+
+// Per-cell render data, so the display shader does ONE filtered lookup per pixel instead of five
+// manual bilinear reads: xy = displacement, z = divergence over a 2.5-cell footprint.
+kernel void prepK(texture2d<float, access::read>  fld [[texture(0)]],
+                  texture2d<float, access::write> out [[texture(1)]],
+                  uint2 gid [[thread_position_in_grid]]) {
+    uint w = fld.get_width(), h = fld.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float2 uv = (float2(gid) + 0.5) / float2(w, h);
+    float2 px = 2.5 / float2(w, h);
+    float2 dxp = bilerp(fld, uv + float2(px.x, 0)).xy, dxm = bilerp(fld, uv - float2(px.x, 0)).xy;
+    float2 dyp = bilerp(fld, uv + float2(0, px.y)).xy, dym = bilerp(fld, uv - float2(0, px.y)).xy;
+    float div = (dxp.x - dxm.x) + (dyp.y - dym.y);
+    out.write(float4(fld.read(gid).xy, div, 0), gid);
+}
+
+// Max |zw| (velocity) over the jelly into acc[2], ×1e6 — lets the CPU tell when it's at rest.
+kernel void maxK(texture2d<float, access::read> t [[texture(0)]],
+                 device atomic_uint* acc [[buffer(0)]],
+                 uint2 gid [[thread_position_in_grid]],
+                 uint lane [[thread_index_in_simdgroup]]) {
+    float e = 0.0;
+    if (gid.x < t.get_width() && gid.y < t.get_height()) e = length(t.read(gid).zw);
+    float m = simd_max(e);
+    if (lane == 0) atomic_fetch_max_explicit(&acc[2], uint(min(m * 1e6, 4e9)), memory_order_relaxed);
 }
 
 // Sum of |xy| (sel.y = 0) or |zw| (sel.y = 1) over a texture into acc[sel.x], fixed point ×1000.
@@ -364,8 +444,9 @@ vertex VOut vs(uint vid [[vertex_id]]) {
 
 fragment float4 fs(VOut in [[stage_in]],
                    texture2d<float, access::sample> scr    [[texture(0)]],
-                   texture2d<float, access::read>   fld    [[texture(1)]],
+                   texture2d<float, access::sample> rfield [[texture(1)]],   // prepK: xy = displacement, z = divergence
                    texture2d<float, access::sample> cursor [[texture(2)]],
+                   texture2d<float, access::sample> pop    [[texture(3)]],   // popSpreadK: xy = displacement
                    constant CompositeParams& cp [[buffer(0)]]) {
     constexpr sampler ss(filter::linear, address::clamp_to_edge);
     float2 uv = in.uv;
@@ -381,11 +462,22 @@ fragment float4 fs(VOut in [[stage_in]],
         }
     }
 
-    float2 px  = 2.5 / float2(fld.get_width(), fld.get_height());   // wide footprint: smooth shading
-    float2 d   = bilerp(fld, uv).xy;
-    float2 dxp = bilerp(fld, uv + float2(px.x, 0)).xy, dxm = bilerp(fld, uv - float2(px.x, 0)).xy;
-    float2 dyp = bilerp(fld, uv + float2(0, px.y)).xy, dym = bilerp(fld, uv - float2(0, px.y)).xy;
-    float div = (dxp.x - dxm.x) + (dyp.y - dym.y);     // > 0 stretched (thin), < 0 squashed (thick)
+    float4 rf = rfield.sample(ss, uv);
+    float2 d = rf.xy;
+    float div = rf.z;                                  // > 0 stretched (thin), < 0 squashed (thick)
+
+    // new content bulges out of its surroundings for a moment
+    if (cp.popStrength > 0.0) {
+        float2 pd = pop.sample(ss, uv).xy * cp.popStrength;
+        float pl = length(pd);
+        if (pl > 0.006) pd *= 0.006 / pl;
+        d += pd;
+    }
+
+    // resting jelly (most pixels, most of the time): it's just the screen
+    if (length(d) < 1e-6 && fabs(div) < 1e-6 && cp.cursorOn == 0) {
+        return float4(scr.sample(ss, uv).rgb, 1.0);
+    }
 
     // refraction through the jelly, with dispersion that grows with the offset
     float ca = cp.fringe;

@@ -25,6 +25,8 @@ final class ImpulseQueue {
 
     func clear() { pending.removeAll() }
 
+    var isEmpty: Bool { pending.isEmpty }
+
     /// Impulses acting this frame. Each one lands at least once even if a frame was skipped.
     func active(now: Double) -> [Impulse] {
         var out: [Impulse] = []

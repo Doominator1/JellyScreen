@@ -16,7 +16,7 @@ struct SimParams {
     var swirl: Float = 0
     var inertGain: Float = 0
     var carryGain: Float = 0
-    var popGain: Float = 0
+    var pad0: Float = 0
     var dt: Float = 1.0 / 120.0
     var impulseCount: Int32 = 0
 }
@@ -46,7 +46,7 @@ struct CompositeParams {
     var lensRadius: Float = 0
     var mouse = SIMD2<Float>(0, 0)
     var lensStrength: Float = 0
-    var pad: Float = 0
+    var popStrength: Float = 0
 }
 
 enum GPUTypes {

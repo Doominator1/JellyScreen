@@ -88,6 +88,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     private func togglePanel() { panel.toggle(anchor: icon.buttonFrame) }
 
     private func settingChanged(_ name: String) {
+        engine?.invalidate()                          // any setting can change the picture: redraw
         switch name {
         case Prefs.enabled.name, "*":
             if settings[Prefs.enabled] != wasEnabled { applyRunState() }
