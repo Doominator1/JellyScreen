@@ -212,7 +212,7 @@ final class JellyEngine: NSObject, MTKViewDelegate {
         if isWindingDown { params.inertGain = 0; params.carryGain = 0 }
 
         // haptics (from last frame's GPU stats)
-        let (speed, accel, maxVelocity, motionActivity, maxDisplacement) = stats.read()
+        let (speed, accel, maxVelocity, motionActivity, maxDisplacement, popMax) = stats.read()
         inputs.haptics.update(HapticDirector.Frame(now: now, jellySpeed: speed, motionAccel: accel,
                                                    clicks: mouse > 0 ? pointerEvents : [], shake: shake),
                               sensitivity: settings.strength(Prefs.hapticsOn, Prefs.haptics) * 0.6)
@@ -275,19 +275,31 @@ final class JellyEngine: NSObject, MTKViewDelegate {
         let atRest = Tuning.passthrough && frame != nil && drewFirstFrame && !needsClear && !wobblePending
             && !isWindingDown && !settings[Prefs.cursorInJelly] && noInput && !pointer.isDown
             && maxDisplacement < Tuning.restDisplacement && maxVelocity < Tuning.restVelocity
-            && motionActivity < Tuning.settleActivity
+            && popMax * Tuning.popIn < Tuning.restDisplacement
+        if Log.verbose, !atRest, restFrames > 0 {
+            var why: [String] = []
+            if !noInput { why.append("input(imp=\(active.count)/\(impulses.isEmpty ? 0 : 1) ptrEv=\(pointerEvents.count) keys=\(keys.count) moved=\(pointerMoved) vel=\(pointer.velocity) inCh=\(inputsChanged))") }
+            if pointer.isDown { why.append("down") }
+            if maxDisplacement >= Tuning.restDisplacement { why.append("disp=\(maxDisplacement)") }
+            if maxVelocity >= Tuning.restVelocity { why.append("vel=\(maxVelocity)") }
+            if popMax * Tuning.popIn >= Tuning.restDisplacement { why.append("pop=\(popMax)") }
+            Diag.count("restBreak:" + why.joined(separator: ","))
+        }
         restFrames = atRest ? restFrames + 1 : 0
         let wantPassthrough = restFrames > Tuning.quietFramesBeforeIdle
 
         let idle = frame != nil && !needsRedraw && !needsClear && !wobblePending && !isWindingDown && !analyze
             && noInput && pointer.position == lastDrawnMouse && quietFrames >= Tuning.quietFramesBeforeIdle
             && !cursorChanged && wantPassthrough == passthrough
+        Diag.tick(now, "passthrough=\(passthrough) rest=\(restFrames) maxV=\(maxVelocity) maxD=\(maxDisplacement) pop=\(popMax) act=\(motionActivity)")
         if idle {
+            Diag.count("draw.idle")
             physicsTime = 0                             // resume cleanly, no catch-up burst
             return
         }
         guard inflight.wait(timeout: .now()) == .success else { return }
         guard let cmd = gpu.queue.makeCommandBuffer() else { inflight.signal(); return }
+        Diag.count(analyze ? (analyzeImage != nil ? "draw.analyzeNew" : "draw.analyzeSettle") : "draw.noAnalyze")
         let redrawLens = needsRedraw
         needsRedraw = false
         lastDrawTime = now
@@ -326,7 +338,8 @@ final class JellyEngine: NSObject, MTKViewDelegate {
             // pop-in activity (ends settle passes as soon as there's nothing left to settle)
             ce.setComputePipelineState(maxPSO)
             for (tex, sel) in [(sim.field, SIMD2<UInt32>(2, 1)), (sim.field, SIMD2<UInt32>(4, 0)),
-                               (motion.forces, SIMD2<UInt32>(3, 2)), (motion.popDisplacement, SIMD2<UInt32>(3, 0))] {
+                               (motion.forces, SIMD2<UInt32>(3, 2)), (motion.popDisplacement, SIMD2<UInt32>(3, 0)),
+                               (motion.popDisplacement, SIMD2<UInt32>(5, 0))] {
                 var s = sel
                 ce.setTexture(tex, index: 0)
                 ce.setBytes(&s, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 1)
@@ -361,6 +374,7 @@ final class JellyEngine: NSObject, MTKViewDelegate {
                 compositor.encode(cmd, rpd, screen: frame?.texture, renderField: sim.renderField,
                                   pop: motion.popDisplacement, cursor: cursorImage?.texture, params: look)
                 // reveal the overlay only once this fresh frame is actually on screen
+                Diag.count("render.overlay")
                 if leaving { drawable.addPresentedHandler { _ in DispatchQueue.main.async { presentation?(true, false) } } }
                 cmd.present(drawable)
             }
@@ -376,6 +390,7 @@ final class JellyEngine: NSObject, MTKViewDelegate {
             let r = lensRect(around: pointer.position)
             look.uvOrigin = r.uvOrigin
             look.uvScale = r.uvSize
+            Diag.count("render.lens")
             if let rpd = lens.currentRenderPassDescriptor, let drawable = lens.currentDrawable {
                 compositor.encode(cmd, rpd, screen: frame?.texture, renderField: sim.renderField,
                                   pop: motion.popDisplacement, cursor: nil, params: look)
@@ -411,6 +426,7 @@ final class GPUStats {
     private var maxVelocity: Float = .infinity       // unknown until the first readback: not at rest
     private var motionActivity: Float = .infinity
     private var maxDisplacement: Float = .infinity
+    private var popMax: Float = .infinity
 
     func next(device: MTLDevice) -> MTLBuffer {
         if buffers.isEmpty {
@@ -425,14 +441,17 @@ final class GPUStats {
     func store(_ b: MTLBuffer, cells: (sim: Float, motion: Float)) {
         let p = b.contents().bindMemory(to: UInt32.self, capacity: 8)
         let s = Float(p[0]) / 1000 / cells.sim, a = Float(p[1]) / 1000 / cells.motion
-        let m = Float(p[2]) / 1e6, act = Float(p[3]) / 1e6, disp = Float(p[4]) / 1e6
-        lock.withLock { speed = s; accel = a; maxVelocity = m; motionActivity = act; maxDisplacement = disp }
+        let m = Float(p[2]) / 1e6, act = Float(p[3]) / 1e6, disp = Float(p[4]) / 1e6, pop = Float(p[5]) / 1e6
+        lock.withLock { speed = s; accel = a; maxVelocity = m; motionActivity = act; maxDisplacement = disp; popMax = pop }
     }
 
-    func read() -> (Float, Float, Float, Float, Float) {
-        lock.withLock { (speed, accel, maxVelocity, motionActivity, maxDisplacement) }
+    func read() -> (Float, Float, Float, Float, Float, Float) {
+        lock.withLock { (speed, accel, maxVelocity, motionActivity, maxDisplacement, popMax) }
     }
     func reset() {
-        lock.withLock { speed = 0; accel = 0; maxVelocity = .infinity; motionActivity = .infinity; maxDisplacement = .infinity }
+        lock.withLock {
+            speed = 0; accel = 0; maxVelocity = .infinity; motionActivity = .infinity
+            maxDisplacement = .infinity; popMax = .infinity
+        }
     }
 }

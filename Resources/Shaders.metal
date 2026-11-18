@@ -269,7 +269,8 @@ kernel void colorK(texture2d<float, access::sample> scr [[texture(0)]],
     out.write(float4(acc / 9.0, 1), gid);
 }
 
-// state: x = fast envelope, y = slow envelope, z = change baseline.
+// state: x = fast envelope, y = slow envelope, z = change baseline, w = busyness (how often this cell
+// changed over the last ~second: spinners, progress bars and video are busy and stop popping).
 kernel void popK(texture2d<float, access::read>  cur      [[texture(0)]],
                  texture2d<float, access::read>  prev     [[texture(1)]],
                  texture2d<float, access::read>  stateIn  [[texture(2)]],
@@ -295,11 +296,13 @@ kernel void popK(texture2d<float, access::read>  cur      [[texture(0)]],
     float2 fsz = float2(flowNow.get_width(), flowNow.get_height());
     float speed = max(length(bilerp(forces, uv).zw), length(bilerp(flowNow, uv).xy / fsz) / mp.dt);
     float stillness = 1.0 / (1.0 + pow(speed / 0.04, 2.0));
-    float kick = saturate(novel * 6.0) * stillness;
+    float kb = 1.0 - exp(-mp.dt / 1.0);
+    float busy = mix(s.w, change > 0.01 ? 1.0 : 0.0, kb);
+    float kick = saturate(novel * 6.0) * stillness / (1.0 + busy * busy * 40.0);
 
     float e1 = max(s.x * exp(-mp.dt / 0.10), kick);
     float e2 = max(s.y * exp(-mp.dt / 0.28), kick);
-    stateOut.write(float4(e1, e2, base, 0), gid);
+    stateOut.write(float4(e1, e2, base, busy), gid);
 }
 
 // Pop energy → a smooth displacement field: minus the gradient of the gaussian-blurred energy

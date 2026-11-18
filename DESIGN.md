@@ -66,7 +66,16 @@ A separate fine map, with cells of about 4 pt, compares full colour between fram
 
 ## Performance
 
-Measured with an offscreen benchmark of the real shaders at 2880×1800 on an M2: the display pass takes about 0.35 ms, physics and preparation 0.2 ms, and analysis under 0.15 ms. JellyScreen's own GPU work is therefore under 1 ms per frame. The real cost of a screen overlay sits in WindowServer, which has to blend a full-screen see-through window over everything and also render the screen again for the capture. The design avoids making it do either when the result wouldn't change:
+Per-process GPU time was measured from the system's accelerator statistics (`ioreg AGXDeviceUserClient`), at hands-off idle, with the Claude window animating the whole time:
+
+| | WindowServer | JellyScreen |
+|---|---|---|
+| JellyScreen off | ~80 ms/s | — |
+| Before this work | 582 ms/s | 144 ms/s |
+| Now | ~225 ms/s | ~80 ms/s |
+| Floor: capture and analysis only | ~224 ms/s | ~67 ms/s |
+
+The biggest cost was a loop. Every overlay present made ScreenCaptureKit report the whole display as dirty, which caused a new capture, then a redraw, then another present, at 60 fps forever. It's broken by dropping capture frames whose pixels are byte-identical to the last one. What remains, with an animating screen, is ScreenCaptureKit itself. Its WindowServer cost is per frame and doesn't depend on resolution: half-resolution capture measured the same. Excluding no windows would save about 50 ms/s, but switching the filter at every wake risks a visible feedback flash, so it isn't done.
 
 - **Passthrough.** When the jelly is flat (under `Tuning.restDisplacement`, about 0.4 px), still, and nothing is pending, the overlay would show exactly the real screen. So it's hidden, and WindowServer draws the screen as if JellyScreen weren't running. The cursor lens moves to a tiny `LensWindow` that renders the same shader over the same capture for just that square, so it's pixel-identical. When anything would visibly move, the overlay is rendered first and revealed only once that fresh frame has been presented. Cursor-in-jelly turns passthrough off, because the real cursor would have to come back.
 - **Frames with no change are ignored.** A capture frame whose dirty-rect list is empty changed nothing. Treating it as new would trigger a redraw, which presents, which can trigger another capture frame: a self-sustaining loop.
@@ -74,7 +83,7 @@ Measured with an offscreen benchmark of the real shaders at 2880×1800 on an M2:
 - **Settle passes stop early.** They stop once the GPU reports no leftover motion or pop-in.
 - **The motion sensor has a deadband.** Force changes too small to move anything visibly are held, so sensor noise can't keep everything busy.
 - **The display shader does one filtered lookup per pixel** of pre-packed render data, and resting pixels take a single-read fast path.
-- **Keyboard polling** runs on its own thread, and the key scan only runs around key events.
+- **Keyboard polling** reads every mapped key's state at 250 Hz on its own thread. A full scan costs about 11 µs, which is 0.3% of one core.
 
 ## The motion sensor
 

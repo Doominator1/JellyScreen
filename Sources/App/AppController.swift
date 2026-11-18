@@ -51,7 +51,7 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     /// Quitting plays the switch-off animation first.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let engine = engine, let overlay = overlay, overlay.isVisible, !engine.isWindingDown else { return .terminateNow }
+        guard let engine = engine, let overlay = overlay, revealed, !engine.isWindingDown else { return .terminateNow }
         windDown(engine, overlay) { NSApp.reply(toApplicationShouldTerminate: true) }
         return .terminateLater
     }
@@ -79,16 +79,45 @@ final class AppController: NSObject, NSApplicationDelegate {
     private func applyPresentation(_ shown: Bool, lens useLens: Bool) {
         jellyShown = shown
         lensShown = !shown && useLens
-        guard revealed else { return }
-        overlay?.alphaValue = shown ? 1 : 0
+        guard revealed, let overlay = overlay else { return }
+        // In passthrough the overlay leaves the screen entirely: a transparent full-screen window
+        // still costs WindowServer a full composite every time anything beneath it changes.
+        if shown {
+            overlay.alphaValue = 1
+            overlay.orderFrontRegardless()
+        } else {
+            overlay.orderOut(nil)
+        }
         lens?.alphaValue = lensShown ? 1 : 0
+        lens?.orderFrontRegardless()
+    }
+
+    // MARK: - Frame loop (a display link of our own, independent of the overlay being on screen)
+
+    private var displayLink: CADisplayLink?
+
+    private func startFrameLoop() {
+        guard displayLink == nil, let screen = NSScreen.screens.first else { return }
+        let link = screen.displayLink(target: self, selector: #selector(frameTick))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+
+    private func stopFrameLoop() {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    @objc private func frameTick() {
+        guard let engine = engine, let overlay = overlay else { return }
+        engine.draw(in: overlay.metalView)
     }
 
     private func updateOverlayVisibility() {
         guard let overlay = overlay, let engine = engine, !engine.isWindingDown else { return }
         overlay.alphaValue = (revealed && jellyShown) ? 1 : 0
         lens?.alphaValue = (revealed && lensShown) ? 1 : 0
-        overlay.orderFrontRegardless()
+        if jellyShown { overlay.orderFrontRegardless() }
         lens?.orderFrontRegardless()              // the lens window sits just above the overlay
     }
 
@@ -118,7 +147,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     /// (Re)create the overlay and engine for the current main display.
     private func rebuildDisplay() {
         engine?.frames.stop()
-        overlay?.metalView.isPaused = true
+        stopFrameLoop()
         overlay?.orderOut(nil)
         lens?.orderOut(nil)
         cursor.setHidden(false)
@@ -166,7 +195,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             lens?.orderFrontRegardless()              // must be on screen for the capture to exclude it
             engine.onFirstDraw = { [weak self] in self?.revealed = true; self?.updateOverlayVisibility() }
             overlay.orderFrontRegardless()
-            overlay.metalView.isPaused = false
+            startFrameLoop()
             // Keep the jelly above everything.
             keepOnTop?.invalidate()
             keepOnTop = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
@@ -181,14 +210,18 @@ final class AppController: NSObject, NSApplicationDelegate {
                 guard let self = self, !(self.settings[Prefs.enabled] && !self.paused) else { return }
                 overlay.alphaValue = 0
                 self.revealed = false
-                overlay.metalView.isPaused = true
+                self.stopFrameLoop()
                 overlay.orderOut(nil)
                 self.lens?.orderOut(nil)
                 engine.frames.stop()
                 self.cursor.setHidden(false)
             }
             // Switching off by hand gets the implosion; sleep/lock just stops.
-            if wasEnabled && !on && overlay.isVisible { windDown(engine, overlay, done: stop) } else { stop() }
+            if wasEnabled && !on && revealed {
+                overlay.alphaValue = 1                // the implosion plays on the overlay, even from passthrough
+                overlay.orderFrontRegardless()
+                windDown(engine, overlay, done: stop)
+            } else { stop() }
         }
         icon.setOn(on, animated: on && !wasEnabled)
         wasEnabled = on

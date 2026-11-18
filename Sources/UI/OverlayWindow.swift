@@ -26,8 +26,10 @@ final class OverlayWindow: NSWindow {
         metalView.framebufferOnly = true
         metalView.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         metalView.layer?.isOpaque = false
-        metalView.preferredFramesPerSecond = display.maxFPS
+        // driven by the app's own display link (so the engine keeps running while this window is
+        // off screen during passthrough), not by MTKView's internal timer
         metalView.isPaused = true
+        metalView.enableSetNeedsDisplay = false
         contentView = metalView
     }
 

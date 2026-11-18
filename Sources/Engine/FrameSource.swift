@@ -61,6 +61,7 @@ final class FrameSource: NSObject, SCStreamOutput, SCStreamDelegate {
     private var excludedWindows: (() -> [CGWindowID])?
     private var textureCache: CVMetalTextureCache?
     private let queue = DispatchQueue(label: "jellyscreen.capture", qos: .userInteractive)
+    private var previousBuffer: CVPixelBuffer?        // last published frame (capture queue only)
 
     init(device: MTLDevice) {
         super.init()
@@ -176,15 +177,24 @@ final class FrameSource: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, sb.isValid else { return }
+        Diag.count("cap.callback")
         // Only complete frames: idle frames carry no new image, and blank/suspended ones can be black.
         guard let infos = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let rawStatus = infos.first?[.status] as? Int,
               SCFrameStatus(rawValue: rawStatus) == .complete,
               let pb = CMSampleBufferGetImageBuffer(sb), let cache = textureCache else { return }
-        // A "complete" frame whose dirty-rect list is empty changed nothing (e.g. it was triggered by
-        // our own excluded overlay presenting). Treating it as new would wake the analysis and a
-        // redraw, which presents again — a self-sustaining 60 fps loop. Ignore it.
-        if let dirty = infos.first?[.dirtyRects] as? [Any], dirty.isEmpty { return }
+        // Drop frames whose pixels didn't actually change. ScreenCaptureKit reports the WHOLE display
+        // as dirty whenever any window presents — including our own excluded overlay — so without
+        // this, every overlay redraw triggers a new capture frame, which triggers another redraw: a
+        // permanent 60 fps loop that made WindowServer do ~7× its normal GPU work. The comparison is
+        // exact (byte-for-byte within the dirty area) and stops at the first difference.
+        let dirty = (infos.first?[.dirtyRects] as? [NSDictionary])?.compactMap { CGRect(dictionaryRepresentation: $0) }
+        if let dirty = dirty, dirty.isEmpty { Diag.count("cap.emptyDirty"); return }
+        if let prev = previousBuffer, FrameSource.identical(pb, prev, within: dirty) {
+            Diag.count("cap.identical")
+            return
+        }
+        Diag.count("cap.accepted")
         let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
         var cv: CVMetalTexture?
         guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, nil, .bgra8Unorm, w, h, 0, &cv) == kCVReturnSuccess,
@@ -199,8 +209,28 @@ final class FrameSource: NSObject, SCStreamOutput, SCStreamDelegate {
             return (true, f, frameCounter)
         }
         guard accepted else { return }
+        previousBuffer = pb
         if count % 240 == 0 { CVMetalTextureCacheFlush(cache, 0) }
         if first { DispatchQueue.main.async { [weak self] in self?.onFirstFrame?() } }
+    }
+
+    /// True if `a` and `b` hold the same pixels inside `rects` (the whole frame if nil).
+    private static func identical(_ a: CVPixelBuffer, _ b: CVPixelBuffer, within rects: [CGRect]?) -> Bool {
+        let w = CVPixelBufferGetWidth(a), h = CVPixelBufferGetHeight(a)
+        guard w == CVPixelBufferGetWidth(b), h == CVPixelBufferGetHeight(b) else { return false }
+        CVPixelBufferLockBaseAddress(a, .readOnly); CVPixelBufferLockBaseAddress(b, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(a, .readOnly); CVPixelBufferUnlockBaseAddress(b, .readOnly) }
+        guard let pa = CVPixelBufferGetBaseAddress(a), let pb = CVPixelBufferGetBaseAddress(b) else { return false }
+        let ra = CVPixelBufferGetBytesPerRow(a), rb = CVPixelBufferGetBytesPerRow(b)
+        let area = (rects ?? [CGRect(x: 0, y: 0, width: w, height: h)])
+            .reduce(CGRect.null) { $0.union($1) }
+            .intersection(CGRect(x: 0, y: 0, width: w, height: h))
+        guard !area.isNull, area.width > 0, area.height > 0 else { return true }
+        let x0 = Int(area.minX.rounded(.down)), x1 = Int(area.maxX.rounded(.up))
+        let y0 = Int(area.minY.rounded(.down)), y1 = Int(area.maxY.rounded(.up))
+        let len = (x1 - x0) * 4
+        for y in y0..<y1 where memcmp(pa + y * ra + x0 * 4, pb + y * rb + x0 * 4, len) != 0 { return false }
+        return true
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
