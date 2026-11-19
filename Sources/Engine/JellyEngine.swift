@@ -416,7 +416,10 @@ final class JellyEngine: NSObject, MTKViewDelegate {
                 // WindowServer isn't showing our frames (e.g. a Mission Control drag): don't keep
                 // rendering 60 full-screen frames nobody sees — just probe a few times a second
                 Diag.count("render.stalledSkip")
-            } else if unpresentedOverlayFrames >= drawables && drewFirstFrame && !leaving {
+            } else if drewFirstFrame && !leaving && (unpresentedOverlayFrames >= drawables
+                       || (unpresentedOverlayFrames > 0 && now - lastOverlayOnScreen > 0.06)) {
+                // a healthy pipeline confirms a frame every ~16 ms; if nothing has been confirmed for
+                // 60 ms, asking for another drawable could block the main thread for up to 1 s
                 Diag.count("render.skipBusy")
             } else {
                 pendingJob = RenderJob(view: view, frame: frame, cursor: cursorImage?.texture, look: look)
@@ -451,13 +454,13 @@ final class JellyEngine: NSObject, MTKViewDelegate {
     /// app to recover (escalating), instead of leaving a frozen picture up.
     private func checkOverlayHealth(view: MTKView) {
         let now = CACurrentMediaTime()
-        guard !passthrough, drewFirstFrame, lastOverlayDraw - lastOverlayOnScreen > 0.25,
+        guard !passthrough, drewFirstFrame, lastOverlayDraw - lastOverlayOnScreen > 0.12,
               now - lastRecovery > 0.25 else { return }
         lastRecovery = now
         lastOverlayOnScreen = now                         // give the recovery step time to work
         unpresentedOverlayFrames = 0
         stallLevel += 1
-        if stallLevel == 2 { frames.setThrottled(true) }
+        if stallLevel == 1 { frames.setThrottled(true) }     // stop competing with WindowServer at once
         Log.info("overlay frames aren't reaching the screen — recovering (step \(stallLevel))")
         onOverlayStalled?(stallLevel)
     }
