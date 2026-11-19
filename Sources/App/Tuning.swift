@@ -23,9 +23,9 @@ enum Tuning {
     static let pressDent: Float = 2.5          // dent while pressed, × (pressure / ordinary)^2.5
     static let cursorLensRadius: Float = 0.045 // the soft lens that always rides under the cursor
     static let cursorLens: Float = 0.12        // its magnification (× Mouse slider)
-    static let clickDV: Float = 0.1            // an ordinary click; × (pressure / ordinary)^2.5, so a light
-                                               // tap is ~10× softer and a hard click ~3× stronger
-    static let pressureContrast: Float = 2.5   // the exponent above
+    static let clickDV: Float = 0.12           // an ordinary click; × (pressure / ordinary)^contrast, so a
+                                               // light tap is ~5× softer and a hard click ~2.5× stronger
+    static let pressureContrast: Float = 1.8   // the exponent above (higher = more light/hard contrast)
     static let forceTouchLevel: Float = 1.9    // × ordinary click pressure = a Force Touch press
     static let clickRadius: Float = 0.11
     static let forceClickDV: Float = 0.5
