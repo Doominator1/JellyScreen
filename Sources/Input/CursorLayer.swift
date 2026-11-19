@@ -54,9 +54,17 @@ final class CursorLayer {
         let target = hide && canHideInBackground
         if target && isHidden {
             let now = CACurrentMediaTime()
-            if now - lastCheck > 0.05, let visible = isVisibleFn {
+            if now - lastCheck > 0.25, let visible = isVisibleFn {
                 lastCheck = now
-                if visible() != 0 && hideCount < 8 { CGDisplayHideCursor(CGMainDisplayID()); hideCount += 1 }
+                // System UI (Mission Control, etc.) forces the cursor back on, effectively resetting
+                // the hide count. Re-hide WITHOUT stacking: undo our recorded hides (harmless if the
+                // system already cleared them), then hide exactly once. Stacking extra hides behind a
+                // cap is what left the real cursor showing after Mission Control closed.
+                if visible() != 0 {
+                    for _ in 0..<hideCount { CGDisplayShowCursor(CGMainDisplayID()) }
+                    CGDisplayHideCursor(CGMainDisplayID())
+                    hideCount = 1
+                }
             }
             return
         }
